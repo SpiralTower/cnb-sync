@@ -1,0 +1,445 @@
+package remote
+
+import (
+	"bytes"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/SpiralTower/cnb-sync/internal/config"
+	"github.com/SpiralTower/cnb-sync/internal/progress"
+)
+
+func TestBasicUploadListDownloadAndPartCleanup(t *testing.T) {
+	t.Parallel()
+	server := newTestDAV(t, config.AuthBasic)
+	defer server.Close()
+
+	cfg := server.config()
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := config.Profile{Name: "app", RemoteDir: "/app", SourceDir: "/srv/app"}
+	local := t.TempDir() + "/app_20261203T010203Z.tar.gz.age"
+	data := bytes.Repeat([]byte("archive-data"), 1024)
+	if err := os.WriteFile(local, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var uploadOutput bytes.Buffer
+	reporter := progress.New(&uploadOutput, int64(len(data)), "Upload", false)
+	if err := client.Upload(profile, "app_20261203T010203Z.tar.gz.age", local, false, reporter); err != nil {
+		t.Fatalf("Upload() error = %v", err)
+	}
+	reporter.Finish()
+	if !strings.Contains(uploadOutput.String(), "100.0%") {
+		t.Fatalf("upload progress = %q", uploadOutput.String())
+	}
+	if server.has("/dav/backup/app/app_20261203T010203Z.tar.gz.age.part") {
+		t.Fatal("remote .part file was not cleaned up")
+	}
+	if stored := server.data("/dav/backup/app/app_20261203T010203Z.tar.gz.age"); !bytes.Equal(stored, data) {
+		t.Fatalf("stored upload has %d bytes, want %d", len(stored), len(data))
+	}
+
+	secondName := "app_20261204T010203Z.tar.gz.age"
+	secondPath := t.TempDir() + "/" + secondName
+	if err := os.WriteFile(secondPath, []byte("newer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Upload(profile, secondName, secondPath, false, nil); err != nil {
+		t.Fatalf("second Upload() error = %v", err)
+	}
+	server.put("/dav/backup/app/ignored.txt", []byte("ignored"))
+
+	archives, err := client.List(profile)
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(archives) != 2 {
+		t.Fatalf("List() returned %d archives, want 2", len(archives))
+	}
+	if archives[0].Name != secondName {
+		t.Fatalf("newest archive = %q", archives[0].Name)
+	}
+	exists, err := client.Exists(profile, archives[1].Name)
+	if err != nil || !exists {
+		t.Fatalf("Exists() = %v, %v", exists, err)
+	}
+
+	downloadPath := t.TempDir() + "/download.age"
+	var downloadOutput bytes.Buffer
+	downloadProgress := progress.New(&downloadOutput, int64(len(data)), "Download", false)
+	if err := client.Download(profile, archives[1].Name, downloadPath, archives[1].Size, downloadProgress); err != nil {
+		t.Fatalf("Download() error = %v", err)
+	}
+	downloadProgress.Finish()
+	got, err := os.ReadFile(downloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("downloaded data differs from uploaded data: got %d bytes %q, want %d bytes %q",
+			len(got), got[:min(len(got), 32)], len(data), data[:32])
+	}
+}
+
+func TestUploadFailureCleansPartFile(t *testing.T) {
+	t.Parallel()
+	server := newTestDAV(t, config.AuthBasic)
+	defer server.Close()
+	server.failPUT(true)
+	client, err := NewClient(server.config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := t.TempDir() + "/app_20261203T010203Z.tar.gz.age"
+	if err := os.WriteFile(local, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profile := config.Profile{Name: "app", RemoteDir: "/app"}
+	err = client.Upload(profile, "app_20261203T010203Z.tar.gz.age", local, false, nil)
+	if err == nil {
+		t.Fatal("Upload() succeeded despite server failure")
+	}
+	if server.has("/dav/backup/app/app_20261203T010203Z.tar.gz.age.part") {
+		t.Fatal("failed upload left a remote .part file")
+	}
+}
+
+func TestDigestAuthenticationUsesServerChallenge(t *testing.T) {
+	t.Parallel()
+	server := newTestDAV(t, config.AuthDigest)
+	defer server.Close()
+	client, err := NewClient(server.config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := config.Profile{Name: "digest", RemoteDir: "/digest"}
+	if err := client.EnsureCategory(profile); err != nil {
+		t.Fatalf("EnsureCategory() with Digest error = %v", err)
+	}
+}
+
+func TestListMissingCategoryIsEmpty(t *testing.T) {
+	t.Parallel()
+	server := newTestDAV(t, config.AuthBasic)
+	defer server.Close()
+	client, err := NewClient(server.config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archives, err := client.List(config.Profile{Name: "missing", RemoteDir: "/missing"})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(archives) != 0 {
+		t.Fatalf("List() returned %d archives", len(archives))
+	}
+}
+
+func TestHTTPSVerificationSupportsCustomCAAndExplicitInsecureMode(t *testing.T) {
+	t.Parallel()
+	dav := &testDAV{
+		t:        t,
+		authType: config.AuthBasic,
+		files:    make(map[string][]byte),
+		dirs:     map[string]struct{}{"/dav/": {}, "/dav/backup/": {}},
+	}
+	dav.server = httptest.NewTLSServer(http.HandlerFunc(dav.serveHTTP))
+	defer dav.Close()
+
+	plainConfig := dav.config()
+	if client, err := NewClient(plainConfig); err != nil {
+		t.Fatal(err)
+	} else if err := client.EnsureCategory(config.Profile{Name: "tls", RemoteDir: "/tls"}); err == nil {
+		t.Fatal("NewClient() trusted an unknown self-signed certificate")
+	}
+
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: dav.server.Certificate().Raw})
+	caFile := t.TempDir() + "/ca.pem"
+	if err := os.WriteFile(caFile, certificatePEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caConfig := dav.config()
+	caConfig.CAFile = caFile
+	client, err := NewClient(caConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnsureCategory(config.Profile{Name: "tls-ca", RemoteDir: "/tls-ca"}); err != nil {
+		t.Fatalf("custom CA request error = %v", err)
+	}
+
+	insecureConfig := dav.config()
+	insecureConfig.InsecureSkipVerify = true
+	client, err = NewClient(insecureConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnsureCategory(config.Profile{Name: "tls-insecure", RemoteDir: "/tls-insecure"}); err != nil {
+		t.Fatalf("insecure request error = %v", err)
+	}
+}
+
+type testDAV struct {
+	t        *testing.T
+	authType string
+	server   *httptest.Server
+	mu       sync.Mutex
+	files    map[string][]byte
+	dirs     map[string]struct{}
+	failPut  bool
+}
+
+func newTestDAV(t *testing.T, authType string) *testDAV {
+	t.Helper()
+	dav := &testDAV{
+		t:        t,
+		authType: authType,
+		files:    make(map[string][]byte),
+		dirs:     map[string]struct{}{"/dav/": {}, "/dav/backup/": {}},
+	}
+	dav.server = httptest.NewServer(http.HandlerFunc(dav.serveHTTP))
+	return dav
+}
+
+func (d *testDAV) Close() { d.server.Close() }
+
+func (d *testDAV) URL() string { return d.server.URL + "/dav" }
+
+func (d *testDAV) config() config.WebDAVConfig {
+	return config.WebDAVConfig{
+		BaseURL:    d.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       d.authType,
+		RemoteRoot: "/backup",
+	}
+}
+
+func (d *testDAV) failPUT(value bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.failPut = value
+}
+
+func (d *testDAV) has(name string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.files[name]
+	return ok
+}
+
+func (d *testDAV) data(name string) []byte {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]byte(nil), d.files[name]...)
+}
+
+func (d *testDAV) put(name string, data []byte) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.files[name] = append([]byte(nil), data...)
+}
+
+func (d *testDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !d.authorized(w, r) {
+		return
+	}
+	switch r.Method {
+	case "MKCOL":
+		d.handleMKCOL(w, r)
+	case http.MethodPut:
+		d.handlePUT(w, r)
+	case http.MethodGet:
+		d.handleGET(w, r)
+	case "PROPFIND":
+		d.handlePROPFIND(w, r)
+	case "MOVE":
+		d.handleMOVE(w, r)
+	case http.MethodDelete:
+		d.handleDELETE(w, r)
+	default:
+		http.Error(w, "unsupported", http.StatusMethodNotAllowed)
+	}
+}
+
+func (d *testDAV) authorized(w http.ResponseWriter, r *http.Request) bool {
+	authHeader := r.Header.Get("Authorization")
+	if d.authType == config.AuthBasic {
+		user, password, ok := r.BasicAuth()
+		if !ok || user != "user" || password != "pass" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="dav"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	if !strings.HasPrefix(authHeader, "Digest ") {
+		w.Header().Set("WWW-Authenticate", `Digest realm="dav", nonce="abc", qop="auth", algorithm=MD5`)
+		w.WriteHeader(http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func (d *testDAV) handleMKCOL(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	name := r.URL.Path
+	if _, ok := d.dirs[name]; ok {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	d.dirs[name] = struct{}{}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (d *testDAV) handlePUT(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failPut {
+		http.Error(w, "injected failure", http.StatusInternalServerError)
+		return
+	}
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "read body", http.StatusBadRequest)
+		return
+	}
+	d.files[r.URL.Path] = data
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (d *testDAV) handleGET(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	data, ok := d.files[r.URL.Path]
+	d.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+	_, _ = w.Write(data)
+}
+
+func (d *testDAV) handlePROPFIND(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	name := r.URL.Path
+	_, isDir := d.dirs[name]
+	data, isFile := d.files[name]
+	if !isDir && !isFile {
+		http.NotFound(w, r)
+		return
+	}
+	children := d.children(name)
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(http.StatusMultiStatus)
+	_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">`)
+	writeDAVResponse(w, name, isDir, int64(len(data)))
+	for _, child := range children {
+		isDir := child.isDir
+		writeDAVResponse(w, child.name, isDir, child.size)
+	}
+	_, _ = io.WriteString(w, `</d:multistatus>`)
+}
+
+type davChild struct {
+	name  string
+	isDir bool
+	size  int64
+}
+
+func (d *testDAV) children(parent string) []davChild {
+	if !strings.HasSuffix(parent, "/") {
+		parent += "/"
+	}
+	seen := make(map[string]struct{})
+	children := make([]davChild, 0)
+	for dir := range d.dirs {
+		if strings.HasPrefix(dir, parent) && dir != parent {
+			rest := strings.TrimPrefix(dir, parent)
+			rest = strings.TrimSuffix(rest, "/")
+			if rest != "" && !strings.Contains(rest, "/") {
+				seen[parent+rest+"/"] = struct{}{}
+			}
+		}
+	}
+	for file := range d.files {
+		if strings.HasPrefix(file, parent) {
+			rest := strings.TrimPrefix(file, parent)
+			if rest != "" && !strings.Contains(rest, "/") {
+				seen[parent+rest] = struct{}{}
+			}
+		}
+	}
+	for name := range seen {
+		_, isDir := d.dirs[name]
+		if isDir {
+			children = append(children, davChild{name: name, isDir: true})
+			continue
+		}
+		children = append(children, davChild{name: name, size: int64(len(d.files[name]))})
+	}
+	sort.Slice(children, func(i, j int) bool { return children[i].name < children[j].name })
+	return children
+}
+
+func writeDAVResponse(w io.Writer, name string, isDir bool, size int64) {
+	escaped := (&url.URL{Path: name}).EscapedPath()
+	_, _ = fmt.Fprintf(w, `<d:response><d:href>%s</d:href><d:propstat><d:prop>`, escaped)
+	if isDir {
+		_, _ = io.WriteString(w, `<d:resourcetype><d:collection/></d:resourcetype>`)
+	} else {
+		_, _ = fmt.Fprintf(w, `<d:resourcetype/><d:getcontentlength>%d</d:getcontentlength>`, size)
+	}
+	_, _ = io.WriteString(w, `<d:getlastmodified>Thu, 03 Dec 2026 10:00:00 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`)
+}
+
+func (d *testDAV) handleMOVE(w http.ResponseWriter, r *http.Request) {
+	destination, err := url.Parse(r.Header.Get("Destination"))
+	if err != nil {
+		http.Error(w, "bad destination", http.StatusBadRequest)
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	data, ok := d.files[r.URL.Path]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if _, exists := d.files[destination.Path]; exists && r.Header.Get("Overwrite") != "T" {
+		w.WriteHeader(http.StatusPreconditionFailed)
+		return
+	}
+	d.files[destination.Path] = data
+	delete(d.files, r.URL.Path)
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (d *testDAV) handleDELETE(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.files[r.URL.Path]; ok {
+		delete(d.files, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if _, ok := d.dirs[r.URL.Path]; ok {
+		delete(d.dirs, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.NotFound(w, r)
+}

@@ -1,0 +1,395 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/SpiralTower/cnb-sync/internal/backup"
+	"github.com/SpiralTower/cnb-sync/internal/config"
+	"github.com/SpiralTower/cnb-sync/internal/progress"
+	"github.com/SpiralTower/cnb-sync/internal/remote"
+)
+
+type App struct {
+	ConfigPath string
+	Version    string
+	In         io.Reader
+	Out        io.Writer
+	Err        io.Writer
+	TTY        bool
+	Now        func() time.Time
+
+	terminal *terminal
+}
+
+func New(version string, in io.Reader, out, errOut io.Writer, tty bool) *App {
+	return &App{
+		ConfigPath: config.ConfigPath,
+		Version:    version,
+		In:         in,
+		Out:        out,
+		Err:        errOut,
+		TTY:        tty,
+		Now:        time.Now,
+	}
+}
+
+func (a *App) Run(args []string) int {
+	opts, err := parseOptions(args)
+	if err != nil {
+		fmt.Fprintf(a.Err, "%s\n", err)
+		fmt.Fprintln(a.Out, helpText("zh-CN"))
+		return 2
+	}
+	a.terminal = newTerminal(a.In, a.Out, a.Err, a.TTY)
+
+	switch opts.command {
+	case commandHelp:
+		language := config.LanguageChinese
+		if cfg, err := config.Load(a.ConfigPath); err == nil {
+			language = cfg.Language
+		}
+		fmt.Fprintln(a.Out, helpText(language))
+		return 0
+	case commandVersion:
+		fmt.Fprintf(a.Out, "cnb-sync %s\n", a.Version)
+		return 0
+	case commandConfig:
+		return a.runConfig()
+	case commandMenu:
+		return a.runMenu()
+	default:
+		return a.runExplicit(opts)
+	}
+}
+
+func (a *App) runExplicit(opts options) int {
+	cfg, err := config.Load(a.ConfigPath)
+	if err != nil {
+		return a.configFailure("zh-CN", err)
+	}
+	profile, err := a.selectProfile(cfg, opts.profile)
+	if err != nil {
+		return a.commandFailure(cfg.Language, err)
+	}
+
+	switch opts.command {
+	case commandUpload:
+		return a.upload(cfg, profile, opts.yes)
+	case commandList:
+		return a.list(cfg, profile)
+	case commandDownload:
+		return a.download(cfg, profile, opts.yes)
+	default:
+		return a.commandFailure(cfg.Language, errors.New("unsupported command"))
+	}
+}
+
+func (a *App) runMenu() int {
+	language, err := a.chooseLanguage(config.LanguageChinese)
+	if err != nil {
+		a.commandFailure(config.LanguageChinese, err)
+		return 1
+	}
+
+	cfg, loadErr := config.Load(a.ConfigPath)
+	if loadErr == nil {
+		follow, err := a.terminal.confirm(language,
+			"是否遵循当前配置？", "Follow the current configuration?", true)
+		if err != nil {
+			return a.commandFailure(language, err)
+		}
+		if !follow {
+			if code := a.configure(&cfg); code != 0 {
+				return code
+			}
+			cfg, loadErr = config.Load(a.ConfigPath)
+		}
+	} else {
+		configure, err := a.terminal.confirm(language,
+			"配置文件不可用，是否现在配置？", "The configuration is unavailable. Configure it now?", true)
+		if err != nil {
+			return a.commandFailure(language, err)
+		}
+		if !configure {
+			return a.configFailure(language, loadErr)
+		}
+		defaults := config.Defaults()
+		defaults.Language = language
+		if code := a.configure(&defaults); code != 0 {
+			return code
+		}
+		cfg, loadErr = config.Load(a.ConfigPath)
+	}
+	if loadErr != nil {
+		return a.configFailure(language, loadErr)
+	}
+	cfg.Language = language
+
+	for {
+		a.terminal.printf(language, "\n1. 上传备份\n2. 列出归档\n3. 下载恢复\n4. 更新配置\n5. 退出\n", "\n1. Upload backup\n2. List archives\n3. Download and restore\n4. Update configuration\n5. Exit\n")
+		choice, err := a.terminal.choose(language, "请选择操作", "Select an operation", 5, 1)
+		if err != nil {
+			return a.commandFailure(language, err)
+		}
+		switch choice {
+		case 1:
+			profile, err := a.selectProfile(cfg, "")
+			if err != nil {
+				a.commandFailure(language, err)
+				continue
+			}
+			a.upload(cfg, profile, false)
+		case 2:
+			profile, err := a.selectProfile(cfg, "")
+			if err != nil {
+				a.commandFailure(language, err)
+				continue
+			}
+			a.list(cfg, profile)
+		case 3:
+			profile, err := a.selectProfile(cfg, "")
+			if err != nil {
+				a.commandFailure(language, err)
+				continue
+			}
+			a.download(cfg, profile, false)
+		case 4:
+			if code := a.configure(&cfg); code != 0 {
+				return code
+			}
+			reloaded, err := config.Load(a.ConfigPath)
+			if err != nil {
+				return a.configFailure(language, err)
+			}
+			language = reloaded.Language
+			cfg = reloaded
+		case 5:
+			return 0
+		}
+	}
+}
+
+func (a *App) upload(cfg config.Config, profile config.Profile, yes bool) int {
+	language := cfg.Language
+	if err := config.ValidateUpload(cfg, profile); err != nil {
+		return a.commandFailure(language, err)
+	}
+	client, err := remote.NewClient(cfg.WebDAV)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+
+	at := a.Now().UTC()
+	name := backup.ArchiveName(profile.Name, at)
+	exists, err := client.Exists(profile, name)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	overwrite := false
+	if exists {
+		if yes {
+			return a.commandFailure(language, errors.New(message(language,
+				"远端同名归档已存在，--yes 模式不会覆盖。",
+				"the remote archive already exists and --yes does not overwrite it.")))
+		}
+		overwrite, err = a.terminal.confirm(language,
+			"远端同名归档已存在，是否覆盖？", "The remote archive already exists. Overwrite it?", false)
+		if err != nil {
+			return a.commandFailure(language, err)
+		}
+		if !overwrite {
+			a.terminal.printf(language, "已取消。\n", "Cancelled.\n")
+			return 0
+		}
+	}
+
+	if err := ensurePrivateDirectory(cfg.Storage.TempDir); err != nil {
+		return a.commandFailure(language, err)
+	}
+	localPath := filepath.Join(cfg.Storage.TempDir, name)
+	if _, err := os.Stat(localPath); err == nil {
+		return a.commandFailure(language, fmt.Errorf(message(language,
+			"本地归档已存在：%s", "local archive already exists: %s"), localPath))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return a.commandFailure(language, err)
+	}
+
+	a.terminal.printf(language, "正在创建加密归档 %s\n", "Creating encrypted archive %s\n", name)
+	if err := backup.CreateEncryptedArchive(profile.SourceDir, profile.Name, profile.EncryptionPassword(cfg), localPath); err != nil {
+		return a.commandFailure(language, err)
+	}
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	label := message(language, "上传", "Upload")
+	reporter := progress.New(a.Out, info.Size(), label, a.TTY)
+	if err := client.Upload(profile, name, localPath, overwrite, reporter); err != nil {
+		_ = os.Remove(localPath)
+		return a.commandFailure(language, err)
+	}
+	reporter.Finish()
+	a.terminal.printf(language, "上传完成：%s\n本地加密归档：%s\n", "Upload complete: %s\nLocal encrypted archive: %s\n", name, localPath)
+	return 0
+}
+
+func (a *App) list(cfg config.Config, profile config.Profile) int {
+	language := cfg.Language
+	if err := cfg.ValidateForRemote(); err != nil {
+		return a.commandFailure(language, err)
+	}
+	client, err := remote.NewClient(cfg.WebDAV)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	archives, err := client.List(profile)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	if len(archives) == 0 {
+		a.terminal.printf(language, "%s\n", "%s\n", noArchives(language, profile.Name))
+		return 0
+	}
+	a.terminal.printf(language, "%-42s  %-12s  %-20s  %12s\n", "%-42s  %-12s  %-20s  %12s\n",
+		message(language, "文件", "File"), categoryLabel(language), message(language, "归档时间（UTC）", "Archive time (UTC)"), message(language, "大小", "Size"))
+	for _, archive := range archives {
+		a.terminal.printf(language, "%-42s  %-12s  %-20s  %12d\n", "%-42s  %-12s  %-20s  %12d\n",
+			archive.Name, archive.Category, archive.Time.UTC().Format("2006-01-02 15:04:05"), archive.Size)
+	}
+	return 0
+}
+
+func (a *App) download(cfg config.Config, profile config.Profile, yes bool) int {
+	language := cfg.Language
+	if err := config.ValidateDownload(cfg, profile); err != nil {
+		return a.commandFailure(language, err)
+	}
+	client, err := remote.NewClient(cfg.WebDAV)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	archives, err := client.List(profile)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	if len(archives) == 0 {
+		return a.commandFailure(language, errors.New(noArchives(language, profile.Name)))
+	}
+
+	selected := archives[0]
+	if !yes {
+		a.terminal.printf(language, "可用归档（按时间倒序）：\n", "Available archives (newest first):\n")
+		for index, archive := range archives {
+			a.terminal.printf("%d. %s  %s  %d B\n", "%d. %s  %s  %d B\n", "%d. %s  %s  %d B\n",
+				index+1, archive.Name, archive.Time.UTC().Format("2006-01-02 15:04:05"), archive.Size)
+		}
+		index, err := a.terminal.choose(language, "选择归档（回车为最新）", "Select an archive (Enter for latest)", len(archives), 1)
+		if err != nil {
+			return a.commandFailure(language, err)
+		}
+		selected = archives[index-1]
+	}
+
+	if !yes {
+		overwrite, err := a.terminal.confirm(language,
+			fmt.Sprintf("将完整替换目录 %s，是否继续？", profile.SourceDir),
+			fmt.Sprintf("The entire directory %s will be replaced. Continue?", profile.SourceDir), false)
+		if err != nil {
+			return a.commandFailure(language, err)
+		}
+		if !overwrite {
+			a.terminal.printf(language, "已取消。\n", "Cancelled.\n")
+			return 0
+		}
+	}
+
+	if err := ensurePrivateDirectory(cfg.Storage.TempDir); err != nil {
+		return a.commandFailure(language, err)
+	}
+	workDir, err := os.MkdirTemp(cfg.Storage.TempDir, ".download-*")
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	defer os.RemoveAll(workDir)
+	encryptedPath := filepath.Join(workDir, selected.Name)
+
+	label := message(language, "下载", "Download")
+	reporter := progress.New(a.Out, selected.Size, label, a.TTY)
+	a.terminal.printf(language, "正在下载 %s\n", "Downloading %s\n", selected.Name)
+	if err := client.Download(profile, selected.Name, encryptedPath, selected.Size, reporter); err != nil {
+		return a.commandFailure(language, err)
+	}
+	reporter.Finish()
+	a.terminal.printf(language, "正在恢复至 %s\n", "Restoring to %s\n", profile.SourceDir)
+	if err := backup.Restore(encryptedPath, profile.SourceDir, profile.EncryptionPassword(cfg)); err != nil {
+		return a.commandFailure(language, err)
+	}
+	a.terminal.printf(language, "恢复完成：%s\n", "Restore complete: %s\n", profile.SourceDir)
+	return 0
+}
+
+func (a *App) selectProfile(cfg config.Config, requested string) (config.Profile, error) {
+	language := cfg.Language
+	if requested != "" {
+		profile, ok := cfg.Profile(requested)
+		if !ok {
+			return config.Profile{}, fmt.Errorf(message(language,
+				"未知备份项 %q", "unknown profile %q"), requested)
+		}
+		return profile, nil
+	}
+	if len(cfg.Profiles) == 0 {
+		return config.Profile{}, errors.New(message(language,
+			"配置中没有备份项", "the configuration has no profiles"))
+	}
+	if !a.TTY {
+		return config.Profile{}, errors.New(message(language,
+			"非交互环境必须指定备份项", "a profile argument is required in a non-interactive environment"))
+	}
+	a.terminal.printf(language, "请选择备份项：\n", "Select a profile:\n")
+	for index, profile := range cfg.Profiles {
+		a.terminal.printf("%d. %s  (%s)\n", "%d. %s  (%s)\n", "%d. %s  (%s)\n", index+1, profile.Name, profile.SourceDir)
+	}
+	index, err := a.terminal.choose(language, "备份项", "Profile", len(cfg.Profiles), 1)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	return cfg.Profiles[index-1], nil
+}
+
+func (a *App) configFailure(language string, err error) int {
+	a.terminal.errorf(language, "错误：%v\n", "Error: %v\n", sanitizeError(err))
+	a.terminal.errorf("%s\n", "%s\n", configHint(language))
+	return 1
+}
+
+func (a *App) commandFailure(language string, err error) int {
+	a.terminal.errorf(language, "错误：%v\n", "Error: %v\n", sanitizeError(err))
+	return 1
+}
+
+func ensurePrivateDirectory(directory string) error {
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("create private working directory: %w", err)
+	}
+	if err := os.Chmod(directory, 0o700); err != nil {
+		return fmt.Errorf("secure private working directory: %w", err)
+	}
+	return nil
+}
+
+func sanitizeError(err error) string {
+	text := err.Error()
+	for _, marker := range []string{"password=", "password:", "secret=", "secret:"} {
+		if index := strings.Index(strings.ToLower(text), marker); index >= 0 {
+			text = text[:index] + marker + " [redacted]"
+		}
+	}
+	return text
+}
