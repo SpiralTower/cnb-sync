@@ -33,7 +33,11 @@ func New(writer io.Writer, total int64, label string, interactive bool) *Reporte
 }
 
 func (r *Reporter) Reader(source io.Reader) io.Reader {
-	return &reader{source: source, reporter: r}
+	tracked := &reader{source: source, reporter: r}
+	if seeker, ok := source.(io.Seeker); ok {
+		return &seekableReader{reader: tracked, source: seeker}
+	}
+	return tracked
 }
 
 func (r *Reporter) Write(p []byte) (int, error) {
@@ -117,6 +121,29 @@ func (r *reader) Read(p []byte) (int, error) {
 		_, _ = r.reporter.Write(p[:n])
 	}
 	return n, err
+}
+
+type seekableReader struct {
+	*reader
+	source io.Seeker
+}
+
+// Seek preserves retry support in upload clients and resets progress so a
+// replayed request is not counted twice.
+func (r *seekableReader) Seek(offset int64, whence int) (int64, error) {
+	position, err := r.source.Seek(offset, whence)
+	if err == nil {
+		r.reporter.setDone(position)
+	}
+	return position, err
+}
+
+func (r *Reporter) setDone(done int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if done >= 0 {
+		r.done = done
+	}
 }
 
 func formatBytes(value int64) string {

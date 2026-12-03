@@ -102,6 +102,9 @@ func TestValidateRejectsInvalidConfiguration(t *testing.T) {
 		"root source": func(cfg *Config) {
 			cfg.Profiles = []Profile{{Name: "app", SourceDir: "/", RemoteDir: "/app"}}
 		},
+		"root temp": func(cfg *Config) {
+			cfg.Storage.TempDir = "/"
+		},
 		"empty remote dir": func(cfg *Config) {
 			cfg.Profiles = []Profile{{Name: "app", SourceDir: "/srv/app"}}
 		},
@@ -173,6 +176,80 @@ func TestValidateUploadRequiresReadableDirectory(t *testing.T) {
 	if err := ValidateUpload(cfg, profile); err == nil || !strings.Contains(err.Error(), "not accessible") {
 		t.Fatalf("ValidateUpload() = %v, want missing source error", err)
 	}
+}
+
+func TestValidateUploadRejectsSymlinkedSourceRoot(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(base, "app")
+	if err := os.Symlink(target, source); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"plain":          source,
+		"trailing slash": source + string(os.PathSeparator),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := uploadConfig(t, base)
+			profile := Profile{Name: "app", SourceDir: path, RemoteDir: "/app"}
+			err := ValidateUpload(cfg, profile)
+			if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+				t.Fatalf("ValidateUpload() = %v, want symbolic link error", err)
+			}
+		})
+	}
+}
+
+func TestValidateUploadRejectsTempDirectoryWithinSource(t *testing.T) {
+	t.Parallel()
+	tests := map[string]func(t *testing.T, source string) string{
+		"same directory": func(_ *testing.T, source string) string {
+			return source
+		},
+		"nested directory": func(_ *testing.T, source string) string {
+			return filepath.Join(source, "work")
+		},
+		"nested below symlink": func(t *testing.T, source string) string {
+			t.Helper()
+			alias := filepath.Join(t.TempDir(), "source-alias")
+			if err := os.Symlink(source, alias); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(alias, "work")
+		},
+	}
+	for name, tempDir := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			source := filepath.Join(base, "source", "app")
+			if err := os.MkdirAll(source, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := uploadConfig(t, base)
+			cfg.Storage.TempDir = tempDir(t, source)
+			profile := Profile{Name: "app", SourceDir: source, RemoteDir: "/app"}
+
+			err := ValidateUpload(cfg, profile)
+			if err == nil || !strings.Contains(err.Error(), "inside source_dir") {
+				t.Fatalf("ValidateUpload() = %v, want temp directory overlap error", err)
+			}
+		})
+	}
+}
+
+func uploadConfig(t *testing.T, base string) Config {
+	t.Helper()
+	cfg := Defaults()
+	cfg.WebDAV.BaseURL = "https://example.com/dav"
+	cfg.WebDAV.Username = "alice"
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "secret"
+	return cfg
 }
 
 func writeConfig(t *testing.T, content string) string {

@@ -244,8 +244,8 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
-	if c.Storage.TempDir == "" || !filepath.IsAbs(c.Storage.TempDir) {
-		return errors.New("storage.temp_dir must be an absolute path")
+	if err := validateTempDir(c.Storage.TempDir); err != nil {
+		return err
 	}
 
 	seen := make(map[string]struct{}, len(c.Profiles))
@@ -269,6 +269,9 @@ func (c Config) Validate() error {
 
 func (c Config) ValidateForExecution(profile Profile) error {
 	if err := c.ValidateForRemote(); err != nil {
+		return err
+	}
+	if err := validateTempDir(c.Storage.TempDir); err != nil {
 		return err
 	}
 	if profile.EncryptionPassword(c) == "" {
@@ -296,6 +299,16 @@ func validateSourceDir(path string) error {
 	}
 	if filepath.Clean(path) == "/" {
 		return errors.New("must not be the filesystem root")
+	}
+	return nil
+}
+
+func validateTempDir(path string) error {
+	if path == "" || !filepath.IsAbs(path) {
+		return errors.New("storage.temp_dir must be an absolute path")
+	}
+	if filepath.Clean(path) == "/" {
+		return errors.New("storage.temp_dir must not be the filesystem root")
 	}
 	return nil
 }
@@ -354,18 +367,76 @@ func ValidateUpload(c Config, profile Profile) error {
 	if err := c.ValidateForExecution(profile); err != nil {
 		return err
 	}
-	info, err := os.Stat(profile.SourceDir)
+	if err := validateSourceDir(profile.SourceDir); err != nil {
+		return fmt.Errorf("source_dir: %w", err)
+	}
+	sourceDir := filepath.Clean(profile.SourceDir)
+	info, err := os.Stat(sourceDir)
 	if err != nil {
 		return fmt.Errorf("source directory is not accessible: %w", err)
 	}
 	if !info.IsDir() {
 		return errors.New("source_dir is not a directory")
 	}
-	file, err := os.Open(profile.SourceDir)
+	rootInfo, err := os.Lstat(sourceDir)
+	if err != nil {
+		return fmt.Errorf("source directory is not accessible: %w", err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("source_dir must not be a symbolic link")
+	}
+	if err := validateTempOutsideSource(c.Storage.TempDir, sourceDir); err != nil {
+		return err
+	}
+	file, err := os.Open(sourceDir)
 	if err != nil {
 		return fmt.Errorf("source directory is not readable: %w", err)
 	}
 	return file.Close()
+}
+
+func validateTempOutsideSource(tempDir, sourceDir string) error {
+	resolvedSource, err := filepath.EvalSymlinks(sourceDir)
+	if err != nil {
+		return fmt.Errorf("resolve source directory: %w", err)
+	}
+	resolvedTemp, err := resolvePathWithExistingPrefix(tempDir)
+	if err != nil {
+		return fmt.Errorf("resolve storage.temp_dir: %w", err)
+	}
+	relative, err := filepath.Rel(resolvedSource, resolvedTemp)
+	if err != nil {
+		return fmt.Errorf("compare storage.temp_dir with source_dir: %w", err)
+	}
+	if relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))) {
+		return errors.New("storage.temp_dir must not be the same as or inside source_dir")
+	}
+	return nil
+}
+
+// resolvePathWithExistingPrefix resolves symlinks in the longest existing
+// prefix so a not-yet-created temp directory can still be compared safely.
+func resolvePathWithExistingPrefix(value string) (string, error) {
+	current := filepath.Clean(value)
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+	}
 }
 
 func ValidateDownload(c Config, profile Profile) error {

@@ -39,6 +39,32 @@ func TestReporterFormatsUnknownTotal(t *testing.T) {
 	}
 }
 
+func TestReaderStaysSeekableAndResetsProgress(t *testing.T) {
+	t.Parallel()
+	reporter := New(io.Discard, 5, "Upload", false)
+	reader := reporter.Reader(strings.NewReader("hello"))
+	seeker, ok := reader.(io.Seeker)
+	if !ok {
+		t.Fatal("tracked seekable source no longer implements io.Seeker")
+	}
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatal(err)
+	}
+	position, err := seeker.Seek(0, io.SeekStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if position != 0 {
+		t.Fatalf("Seek() position = %d, want 0", position)
+	}
+	reporter.mu.Lock()
+	done := reporter.done
+	reporter.mu.Unlock()
+	if done != 0 {
+		t.Fatalf("progress after Seek() = %d, want 0", done)
+	}
+}
+
 func TestFormatting(t *testing.T) {
 	t.Parallel()
 	if got := formatBytes(1536); got != "1.5 KiB" {

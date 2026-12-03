@@ -28,6 +28,7 @@ func TestCreateExtractRoundTripPreservesTreeMetadataAndSymlinks(t *testing.T) {
 	mustMkdir(t, filepath.Join(source, "nested"), 0o750)
 	writeFile(t, filepath.Join(source, "visible.txt"), []byte("visible"), 0o640)
 	writeFile(t, filepath.Join(source, ".hidden"), []byte("hidden"), 0o600)
+	writeFile(t, filepath.Join(source, `literal\backslash.txt`), []byte("backslash"), 0o600)
 	writeFile(t, filepath.Join(source, "nested", "run.sh"), []byte("#!/bin/sh\n"), 0o751)
 	if err := os.Symlink("../visible.txt", filepath.Join(source, "nested", "link")); err != nil {
 		t.Fatal(err)
@@ -54,6 +55,7 @@ func TestCreateExtractRoundTripPreservesTreeMetadataAndSymlinks(t *testing.T) {
 
 	readFileEqual(t, filepath.Join(destination, "visible.txt"), []byte("visible"))
 	readFileEqual(t, filepath.Join(destination, ".hidden"), []byte("hidden"))
+	readFileEqual(t, filepath.Join(destination, `literal\backslash.txt`), []byte("backslash"))
 	readFileEqual(t, filepath.Join(destination, "nested", "run.sh"), []byte("#!/bin/sh\n"))
 	assertTreeMode(t, filepath.Join(destination, "visible.txt"), 0o640)
 	assertTreeMode(t, filepath.Join(destination, "nested", "run.sh"), 0o751)

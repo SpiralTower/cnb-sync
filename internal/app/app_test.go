@@ -228,6 +228,93 @@ func TestSanitizeErrorRedactsCredentialAssignments(t *testing.T) {
 	}
 }
 
+func TestEnsurePrivateDirectoryDoesNotChmodExistingDirectory(t *testing.T) {
+	t.Parallel()
+	directory := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateDirectory(directory); err != nil {
+		t.Fatalf("ensurePrivateDirectory() error = %v", err)
+	}
+	info, err := os.Stat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("existing directory mode = %o, want 0755", got)
+	}
+}
+
+func TestEnsurePrivateDirectoryCreatesPrivateDirectory(t *testing.T) {
+	t.Parallel()
+	directory := filepath.Join(t.TempDir(), "missing", "work")
+	if err := ensurePrivateDirectory(directory); err != nil {
+		t.Fatalf("ensurePrivateDirectory() error = %v", err)
+	}
+	info, err := os.Stat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("created directory mode = %o, want 0700", got)
+	}
+}
+
+func TestEnsurePrivateDirectoryRejectsSymlink(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateDirectory(link); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("ensurePrivateDirectory() = %v, want symbolic link error", err)
+	}
+}
+
+func TestSecretUsesHiddenTerminalRead(t *testing.T) {
+	t.Parallel()
+	input, err := os.CreateTemp(t.TempDir(), "terminal-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+
+	var out bytes.Buffer
+	ui := newTerminal(input, &out, io.Discard, true)
+	ui.isTerminal = func(int) bool { return true }
+	called := false
+	ui.readPassword = func(fd int) ([]byte, error) {
+		called = true
+		if fd != int(input.Fd()) {
+			t.Fatalf("password fd = %d, want %d", fd, input.Fd())
+		}
+		return []byte("typed-secret"), nil
+	}
+
+	got, err := ui.secret(config.LanguageEnglish, "Secret", "Secret", "")
+	if err != nil {
+		t.Fatalf("secret() error = %v", err)
+	}
+	if !called {
+		t.Fatal("secret() used the regular prompt")
+	}
+	if got != "typed-secret" {
+		t.Fatalf("secret() = %q", got)
+	}
+	if !strings.HasSuffix(out.String(), "\n") {
+		t.Fatalf("secret prompt did not finish its line: %q", out.String())
+	}
+}
+
 func TestNonInteractiveProfileSelectionRequiresArgument(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()

@@ -375,7 +375,24 @@ func (a *App) commandFailure(language string, err error) int {
 }
 
 func ensurePrivateDirectory(directory string) error {
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	info, err := os.Lstat(directory)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("private working directory must not be a symbolic link")
+		}
+		if !info.IsDir() {
+			return errors.New("private working directory is not a directory")
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect private working directory: %w", err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(directory), 0o700); err != nil {
+		return fmt.Errorf("create private working directory parent: %w", err)
+	}
+	if err := os.Mkdir(directory, 0o700); err != nil {
 		return fmt.Errorf("create private working directory: %w", err)
 	}
 	if err := os.Chmod(directory, 0o700); err != nil {

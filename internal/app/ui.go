@@ -5,23 +5,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
+
+	"golang.org/x/term"
 )
 
 type terminal struct {
-	in          *bufio.Reader
-	out         io.Writer
-	err         io.Writer
-	interactive bool
+	in           *bufio.Reader
+	input        io.Reader
+	out          io.Writer
+	err          io.Writer
+	interactive  bool
+	isTerminal   func(int) bool
+	readPassword func(int) ([]byte, error)
 }
 
 func newTerminal(in io.Reader, out, errOut io.Writer, interactive bool) *terminal {
 	return &terminal{
-		in:          bufio.NewReader(in),
-		out:         out,
-		err:         errOut,
-		interactive: interactive,
+		in:           bufio.NewReader(in),
+		input:        in,
+		out:          out,
+		err:          errOut,
+		interactive:  interactive,
+		isTerminal:   term.IsTerminal,
+		readPassword: term.ReadPassword,
 	}
 }
 
@@ -54,6 +63,21 @@ func (t *terminal) secret(language, chinese, english, current string) (string, e
 	label := message(language, chinese, english)
 	if current != "" {
 		label += message(language, "（已设置，直接回车保留）", " (set; press Enter to keep)")
+	}
+	if t.interactive {
+		if file, ok := t.input.(*os.File); ok && t.isTerminal(int(file.Fd())) {
+			t.printf(language, "%s: ", "%s: ", label)
+			password, err := t.readPassword(int(file.Fd()))
+			fmt.Fprintln(t.out)
+			if err != nil {
+				return "", errors.New(message(language, "读取密码失败", "could not read password"))
+			}
+			value := strings.TrimSpace(string(password))
+			if value == "" {
+				return current, nil
+			}
+			return value, nil
+		}
 	}
 	value, err := t.prompt(language, label, label, "")
 	if err != nil {

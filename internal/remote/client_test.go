@@ -127,6 +127,19 @@ func TestDigestAuthenticationUsesServerChallenge(t *testing.T) {
 	if err := client.EnsureCategory(profile); err != nil {
 		t.Fatalf("EnsureCategory() with Digest error = %v", err)
 	}
+	local := t.TempDir() + "/digest_20261203T010203Z.tar.gz.age"
+	data := []byte("digest archive data")
+	if err := os.WriteFile(local, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reporter := progress.New(io.Discard, int64(len(data)), "Upload", false)
+	name := "digest_20261203T010203Z.tar.gz.age"
+	if err := client.Upload(profile, name, local, false, reporter); err != nil {
+		t.Fatalf("Upload() with Digest error = %v", err)
+	}
+	if stored := server.data("/dav/backup/digest/" + name); !bytes.Equal(stored, data) {
+		t.Fatalf("digest upload stored %q, want %q", stored, data)
+	}
 }
 
 func TestListMissingCategoryIsEmpty(t *testing.T) {

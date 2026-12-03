@@ -145,6 +145,18 @@ func TestInstallerRejectsUnsupportedArchitecture(t *testing.T) {
 	}
 }
 
+func TestREADMEInstallerUsesHTTPS(t *testing.T) {
+	t.Parallel()
+	content, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secureCommand = "bash <(curl -fsSL https://raw.githubusercontent.com/SpiralTower/cnb-sync/main/install.sh)"
+	if !strings.Contains(string(content), secureCommand) {
+		t.Fatalf("README installer command does not use HTTPS")
+	}
+}
+
 func fakeInstallerBin(t *testing.T, base, machine string) string {
 	t.Helper()
 	bin := filepath.Join(base, "fake-bin")

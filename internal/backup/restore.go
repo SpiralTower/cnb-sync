@@ -228,11 +228,11 @@ func safeArchiveName(name string) (clean, root, relative string, err error) {
 	if name == "" || strings.ContainsRune(name, '\x00') {
 		return "", "", "", errors.New("archive contains an empty or invalid path")
 	}
-	normalized := strings.ReplaceAll(name, `\`, "/")
-	if path.IsAbs(normalized) {
+	// Backslashes are literal filename characters on this Linux-only tool.
+	if path.IsAbs(name) {
 		return "", "", "", fmt.Errorf("archive path is absolute: %s", name)
 	}
-	clean = path.Clean(normalized)
+	clean = path.Clean(name)
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", "", "", fmt.Errorf("unsafe archive path: %s", name)
 	}
