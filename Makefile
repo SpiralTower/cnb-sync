@@ -10,7 +10,7 @@ test:
 	go test ./...
 
 lint:
-	test -z "$$(gofmt -l cmd internal integration install_test.go ci_config_test.go)"
+	test -z "$$(gofmt -l cmd internal integration install_test.go)"
 	go vet ./...
 
 cross:

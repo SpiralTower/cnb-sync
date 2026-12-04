@@ -13,6 +13,7 @@ func TestSaveLoadRoundTripAndPermissions(t *testing.T) {
 	configPath := filepath.Join(dir, "private", "cnb-sync-conf.conf")
 	cfg := Defaults()
 	cfg.Language = LanguageEnglish
+	cfg.RestoreMode = RestoreMerge
 	cfg.WebDAV = WebDAVConfig{
 		BaseURL:    "https://example.com/dav/",
 		Username:   "alice",
@@ -38,6 +39,9 @@ func TestSaveLoadRoundTripAndPermissions(t *testing.T) {
 	}
 	if loaded.WebDAV.BaseURL != "https://example.com/dav" {
 		t.Fatalf("BaseURL = %q", loaded.WebDAV.BaseURL)
+	}
+	if loaded.RestoreMode != RestoreMerge || !loaded.RestoreModeConfigured() {
+		t.Fatalf("RestoreMode = %q, configured = %v", loaded.RestoreMode, loaded.RestoreModeConfigured())
 	}
 	if loaded.WebDAV.RemoteRoot != "/root" {
 		t.Fatalf("RemoteRoot = %q", loaded.WebDAV.RemoteRoot)
@@ -75,11 +79,33 @@ func TestLoadRejectsUnknownAndMistypedFields(t *testing.T) {
 	}
 }
 
+func TestRestoreModePresenceDistinguishesMissingFromAsk(t *testing.T) {
+	t.Parallel()
+	missing := writeConfig(t, "language: zh-CN\n")
+	cfg, err := Load(missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RestoreMode != RestoreAsk || cfg.RestoreModeConfigured() {
+		t.Fatalf("missing mode = %q, configured = %v", cfg.RestoreMode, cfg.RestoreModeConfigured())
+	}
+
+	explicit := writeConfig(t, "language: zh-CN\nrestore_mode: ask\n")
+	cfg, err = Load(explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RestoreMode != RestoreAsk || !cfg.RestoreModeConfigured() {
+		t.Fatalf("explicit mode = %q, configured = %v", cfg.RestoreMode, cfg.RestoreModeConfigured())
+	}
+}
+
 func TestValidateRejectsInvalidConfiguration(t *testing.T) {
 	t.Parallel()
 	tests := map[string]func(*Config){
-		"language": func(cfg *Config) { cfg.Language = "fr-FR" },
-		"base URL": func(cfg *Config) { cfg.WebDAV.BaseURL = "relative" },
+		"language":     func(cfg *Config) { cfg.Language = "fr-FR" },
+		"restore mode": func(cfg *Config) { cfg.RestoreMode = "automatic" },
+		"base URL":     func(cfg *Config) { cfg.WebDAV.BaseURL = "relative" },
 		"URL credentials": func(cfg *Config) {
 			cfg.WebDAV.BaseURL = "https://user:pass@example.com/dav"
 		},

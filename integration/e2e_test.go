@@ -97,6 +97,15 @@ func TestBinaryUploadListAndRestore(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("restored tree differs\nbefore: %#v\nafter:  %#v", before, after)
 	}
+
+	writeFile(t, filepath.Join(source, "current.txt"), []byte("changed again"), 0o600)
+	writeFile(t, filepath.Join(source, "merge-only.txt"), []byte("keep"), 0o600)
+	output := runBinary("--download", "app", "--merge", "--yes")
+	if !strings.Contains(output, "overwrite current.txt") || !strings.Contains(output, "merge nested") {
+		t.Fatalf("merge output = %q", output)
+	}
+	readFileEqual(t, filepath.Join(source, "current.txt"), []byte("current"))
+	readFileEqual(t, filepath.Join(source, "merge-only.txt"), []byte("keep"))
 }
 
 type snapshotEntry struct {
@@ -173,5 +182,16 @@ func writeFile(t *testing.T, name string, data []byte, mode os.FileMode) {
 	}
 	if err := os.Chmod(name, mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func readFileEqual(t *testing.T, name string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s = %q, want %q", name, got, want)
 	}
 }

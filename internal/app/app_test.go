@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SpiralTower/cnb-sync/internal/backup"
 	"github.com/SpiralTower/cnb-sync/internal/config"
 )
 
@@ -106,6 +107,18 @@ func TestExplicitCommandsEndToEnd(t *testing.T) {
 		t.Fatalf("restored tree differs from backup\nbefore: %#v\nafter:  %#v", before, after)
 	}
 
+	writeAppFile(t, filepath.Join(source, "current.txt"), []byte("changed again"), 0o600)
+	writeAppFile(t, filepath.Join(source, "merge-only.txt"), []byte("keep me"), 0o600)
+	code, output, errOutput = run("--download", "app", "--merge", "--yes")
+	if code != 0 {
+		t.Fatalf("merge download code = %d, stderr = %q", code, errOutput)
+	}
+	if !strings.Contains(output, "overwrite current.txt") || !strings.Contains(output, "merge nested") {
+		t.Fatalf("merge item output = %q", output)
+	}
+	readAppFileEqual(t, filepath.Join(source, "current.txt"), []byte("current"))
+	readAppFileEqual(t, filepath.Join(source, "merge-only.txt"), []byte("keep me"))
+
 	code, _, errOutput = run("--upload", "app", "--yes")
 	if code == 0 || !strings.Contains(errOutput, "does not overwrite") {
 		t.Fatalf("conflict code = %d, stderr = %q", code, errOutput)
@@ -147,6 +160,229 @@ func TestBareCommandSelectsLanguageAndUsesConfig(t *testing.T) {
 	}
 }
 
+func TestMenuDownloadPreservesSessionLanguage(t *testing.T) {
+	t.Parallel()
+	server := newAppDAV(t)
+	defer server.Close()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	writeAppFile(t, filepath.Join(source, "current.txt"), []byte("archived"), 0o600)
+
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.RestoreMode = config.RestoreReplace
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    server.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-secret"
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: source, RemoteDir: "/app"}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(tty bool, input string, args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		application := New("test", strings.NewReader(input), &out, &errOut, tty)
+		application.ConfigPath = configPath
+		application.Now = func() time.Time {
+			return time.Date(2026, 12, 3, 8, 9, 10, 0, time.UTC)
+		}
+		code := application.Run(args)
+		return code, out.String(), errOut.String()
+	}
+	if code, _, errOut := run(false, "", "--upload", "app", "--yes"); code != 0 {
+		t.Fatalf("upload code = %d, stderr = %q", code, errOut)
+	}
+
+	code, output, errOutput := run(true, "2\n\n3\n\n\ny\n5\n")
+	if code != 0 {
+		t.Fatalf("menu code = %d, stderr = %q, output = %q", code, errOutput, output)
+	}
+	if got := strings.Count(output, "Select an operation"); got != 2 {
+		t.Fatalf("menu returned in a different language after download: %d English menus, output = %q", got, output)
+	}
+	if strings.Contains(output, "Select restore mode") {
+		t.Fatalf("configured restore mode unexpectedly prompted: %q", output)
+	}
+	reloaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Language != config.LanguageChinese {
+		t.Fatalf("download persisted session language %q", reloaded.Language)
+	}
+}
+
+func TestInteractiveDownloadChoosesAndPersistsMergeMode(t *testing.T) {
+	t.Parallel()
+	server := newAppDAV(t)
+	defer server.Close()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, filepath.Join(source, "nested"), 0o755)
+	writeAppFile(t, filepath.Join(source, "current.txt"), []byte("archived"), 0o600)
+	writeAppFile(t, filepath.Join(source, "nested", "archived.txt"), []byte("nested"), 0o600)
+
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    server.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-secret"
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: source, RemoteDir: "/app"}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(tty bool, input string, args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		application := New("test", strings.NewReader(input), &out, &errOut, tty)
+		application.ConfigPath = configPath
+		application.Now = func() time.Time {
+			return time.Date(2026, 12, 3, 8, 9, 10, 0, time.UTC)
+		}
+		code := application.Run(args)
+		return code, out.String(), errOut.String()
+	}
+	if code, _, errOut := run(false, "", "--upload", "app", "--yes"); code != 0 {
+		t.Fatalf("upload code = %d, stderr = %q", code, errOut)
+	}
+
+	configData, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configData = bytes.ReplaceAll(configData, []byte("restore_mode: ask\n"), nil)
+	if err := os.WriteFile(configPath, configData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeAppFile(t, filepath.Join(source, "current.txt"), []byte("changed"), 0o600)
+	writeAppFile(t, filepath.Join(source, "keep.txt"), []byte("keep"), 0o600)
+
+	code, output, errOutput := run(true, "2\ny\n\ny\n", "--download", "app")
+	if code != 0 {
+		t.Fatalf("interactive download code = %d, stderr = %q", code, errOutput)
+	}
+	if !strings.Contains(output, "Select restore mode") ||
+		!strings.Contains(output, "overwrite current.txt") ||
+		!strings.Contains(output, "merge nested") ||
+		!strings.Contains(output, "conflicting paths will be replaced entirely") {
+		t.Fatalf("interactive merge output = %q", output)
+	}
+	readAppFileEqual(t, filepath.Join(source, "current.txt"), []byte("archived"))
+	readAppFileEqual(t, filepath.Join(source, "keep.txt"), []byte("keep"))
+
+	reloaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.RestoreMode != config.RestoreMerge || !reloaded.RestoreModeConfigured() {
+		t.Fatalf("persisted restore mode = %q, configured = %v", reloaded.RestoreMode, reloaded.RestoreModeConfigured())
+	}
+}
+
+func TestMissingRestoreModeCanBeSavedAsAsk(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.ReplaceAll(data, []byte("restore_mode: ask\n"), nil)
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RestoreModeConfigured() {
+		t.Fatal("test config unexpectedly contains restore_mode")
+	}
+	cfg.Language = config.LanguageEnglish
+
+	var out, errOut bytes.Buffer
+	input := strings.NewReader("1\nn\n")
+	application := New("test", input, &out, &errOut, true)
+	application.terminal = newTerminal(input, &out, &errOut, true)
+	application.ConfigPath = configPath
+	mode, err := application.chooseRestoreMode(&cfg, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode != backup.RestoreReplace {
+		t.Fatalf("mode = %q", mode)
+	}
+	reloaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.RestoreMode != config.RestoreAsk || !reloaded.RestoreModeConfigured() {
+		t.Fatalf("persisted mode = %q, configured = %v", reloaded.RestoreMode, reloaded.RestoreModeConfigured())
+	}
+	if reloaded.Language != config.LanguageChinese {
+		t.Fatalf("saving restore mode persisted session language %q", reloaded.Language)
+	}
+}
+
+func TestDownloadPreflightRejectsMergeSymlinkBeforeRemoteAccess(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	mustAppMkdir(t, outside, 0o755)
+	target := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, filepath.Dir(target), 0o755)
+	if err := os.Symlink(outside, target); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    "http://127.0.0.1:1/dav",
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "secret"
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: target, RemoteDir: "/app"}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader(""), &out, &errOut, false)
+	application.ConfigPath = configPath
+	code := application.Run([]string{"--download", "app", "--merge", "--yes"})
+	if code == 0 {
+		t.Fatal("download succeeded with a symlink merge target")
+	}
+	if !strings.Contains(errOut.String(), "must not be a symbolic link") {
+		t.Fatalf("stderr = %q", errOut.String())
+	}
+}
+
 func TestExplicitHelpUsesConfiguredLanguage(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -171,6 +407,9 @@ func TestExplicitHelpUsesConfiguredLanguage(t *testing.T) {
 	if !strings.Contains(out.String(), "Usage:") {
 		t.Fatalf("help output = %q", out.String())
 	}
+	if !strings.Contains(out.String(), "--merge") {
+		t.Fatalf("help output does not document --merge: %q", out.String())
+	}
 }
 
 func TestParseOptions(t *testing.T) {
@@ -180,13 +419,17 @@ func TestParseOptions(t *testing.T) {
 		command string
 		profile string
 		yes     bool
+		merge   bool
 		wantErr bool
 	}{
 		{args: nil, command: commandMenu},
 		{args: []string{"--upload", "app", "--yes"}, command: commandUpload, profile: "app", yes: true},
 		{args: []string{"--download=app"}, command: commandDownload, profile: "app"},
+		{args: []string{"--download", "app", "--merge"}, command: commandDownload, profile: "app", merge: true},
 		{args: []string{"--list", "one", "two"}, wantErr: true},
 		{args: []string{"--upload", "--list"}, wantErr: true},
+		{args: []string{"--upload", "app", "--merge"}, wantErr: true},
+		{args: []string{"--list", "app", "--merge"}, wantErr: true},
 		{args: []string{"--yes"}, wantErr: true},
 		{args: []string{"--unknown"}, wantErr: true},
 	}
@@ -201,7 +444,7 @@ func TestParseOptions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseOptions(%v) error = %v", test.args, err)
 		}
-		if got.command != test.command || got.profile != test.profile || got.yes != test.yes {
+		if got.command != test.command || got.profile != test.profile || got.yes != test.yes || got.merge != test.merge {
 			t.Fatalf("parseOptions(%v) = %+v", test.args, got)
 		}
 	}
@@ -355,6 +598,7 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 		"",
 		filepath.Join(base, "work"),
 		"archive-pass",
+		"",
 		"1",
 		"app",
 		filepath.Join(base, "source"),
@@ -381,6 +625,9 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 	}
 	if cfg.Archive.Password != "archive-pass" {
 		t.Fatalf("archive password was not persisted")
+	}
+	if cfg.RestoreMode != config.RestoreAsk {
+		t.Fatalf("restore mode = %q, want ask", cfg.RestoreMode)
 	}
 	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "app" || cfg.Profiles[0].RemoteDir != "/app" {
 		t.Fatalf("profiles = %+v", cfg.Profiles)

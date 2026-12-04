@@ -20,6 +20,7 @@ type options struct {
 	command string
 	profile string
 	yes     bool
+	merge   bool
 }
 
 func parseOptions(args []string) (options, error) {
@@ -29,6 +30,8 @@ func parseOptions(args []string) (options, error) {
 		switch {
 		case arg == "--yes":
 			result.yes = true
+		case arg == "--merge":
+			result.merge = true
 		case arg == "--help" || arg == "-h":
 			if err := setCommand(&result, &commandSeen, commandHelp); err != nil {
 				return options{}, err
@@ -81,6 +84,9 @@ func parseOptions(args []string) (options, error) {
 	}
 	if result.command == commandMenu && result.yes {
 		return options{}, errors.New("--yes requires a command")
+	}
+	if result.merge && result.command != commandDownload {
+		return options{}, errors.New("--merge may only be used with --download")
 	}
 	return result, nil
 }

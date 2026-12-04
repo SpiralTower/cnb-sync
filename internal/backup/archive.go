@@ -119,6 +119,9 @@ func CreateEncryptedArchive(sourceDir, profile, password, destination string) er
 func writeTar(writer *tar.Writer, sourceDir string) error {
 	sourceDir = filepath.Clean(sourceDir)
 	rootName := filepath.Base(sourceDir)
+	if isTransactionName(rootName) {
+		return fmt.Errorf("source directory has reserved transaction name %s", rootName)
+	}
 
 	rootInfo, err := os.Lstat(sourceDir)
 	if err != nil {
@@ -141,6 +144,9 @@ func writeTar(writer *tar.Writer, sourceDir string) error {
 			return fmt.Errorf("resolve archive path: %w", err)
 		}
 		archivePath := path.Join(rootName, filepath.ToSlash(relative))
+		if containsTransactionPath(filepath.ToSlash(relative)) {
+			return fmt.Errorf("source contains reserved transaction path %s", archivePath)
+		}
 		info, err := os.Lstat(filePath)
 		if err != nil {
 			return fmt.Errorf("inspect source %s: %w", filePath, err)

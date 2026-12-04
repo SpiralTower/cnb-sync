@@ -84,7 +84,7 @@ func (a *App) runExplicit(opts options) int {
 	case commandList:
 		return a.list(cfg, profile)
 	case commandDownload:
-		return a.download(cfg, profile, opts.yes)
+		return a.download(cfg, profile, opts.yes, opts.merge)
 	default:
 		return a.commandFailure(cfg.Language, errors.New("unsupported command"))
 	}
@@ -158,7 +158,13 @@ func (a *App) runMenu() int {
 				a.commandFailure(language, err)
 				continue
 			}
-			a.download(cfg, profile, false)
+			a.download(cfg, profile, false, false)
+			reloaded, err := config.Load(a.ConfigPath)
+			if err != nil {
+				return a.configFailure(language, err)
+			}
+			cfg = reloaded
+			cfg.Language = language
 		case 4:
 			if code := a.configure(&cfg); code != 0 {
 				return code
@@ -265,9 +271,16 @@ func (a *App) list(cfg config.Config, profile config.Profile) int {
 	return 0
 }
 
-func (a *App) download(cfg config.Config, profile config.Profile, yes bool) int {
+func (a *App) download(cfg config.Config, profile config.Profile, yes, merge bool) int {
 	language := cfg.Language
 	if err := config.ValidateDownload(cfg, profile); err != nil {
+		return a.commandFailure(language, err)
+	}
+	mode, err := a.chooseRestoreMode(&cfg, merge, yes)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	if err := validateRestorePreflight(profile.SourceDir, mode); err != nil {
 		return a.commandFailure(language, err)
 	}
 	client, err := remote.NewClient(cfg.WebDAV)
@@ -297,9 +310,13 @@ func (a *App) download(cfg config.Config, profile config.Profile, yes bool) int 
 	}
 
 	if !yes {
-		overwrite, err := a.terminal.confirm(language,
-			fmt.Sprintf("将完整替换目录 %s，是否继续？", profile.SourceDir),
-			fmt.Sprintf("The entire directory %s will be replaced. Continue?", profile.SourceDir), false)
+		chinese := fmt.Sprintf("将完整替换目录 %s，删除归档外文件。是否继续？", profile.SourceDir)
+		english := fmt.Sprintf("The entire directory %s will be replaced and files outside the archive will be deleted. Continue?", profile.SourceDir)
+		if mode == backup.RestoreMerge {
+			chinese = fmt.Sprintf("将合并覆盖目录 %s，未涉及的归档外文件将保留，类型冲突路径将被整体替换。是否继续？", profile.SourceDir)
+			english = fmt.Sprintf("The directory %s will be merged. Unrelated files outside the archive will be kept, and conflicting paths will be replaced entirely. Continue?", profile.SourceDir)
+		}
+		overwrite, err := a.terminal.confirm(language, chinese, english, false)
 		if err != nil {
 			return a.commandFailure(language, err)
 		}
@@ -327,11 +344,91 @@ func (a *App) download(cfg config.Config, profile config.Profile, yes bool) int 
 	}
 	reporter.Finish()
 	a.terminal.printf(language, "正在恢复至 %s\n", "Restoring to %s\n", profile.SourceDir)
-	if err := backup.Restore(encryptedPath, profile.SourceDir, profile.EncryptionPassword(cfg)); err != nil {
+	var events []backup.RestoreEvent
+	err = backup.Restore(encryptedPath, profile.SourceDir, profile.EncryptionPassword(cfg), backup.RestoreOptions{
+		Mode: mode,
+		OnItem: func(event backup.RestoreEvent) {
+			events = append(events, event)
+		},
+	})
+	if err != nil {
 		return a.commandFailure(language, err)
+	}
+	if mode == backup.RestoreMerge {
+		for _, event := range events {
+			label := message(language, "新增", "new")
+			switch event.Action {
+			case backup.RestoreActionOverwrite:
+				label = message(language, "覆盖", "overwrite")
+			case backup.RestoreActionMerge:
+				label = message(language, "合并", "merge")
+			}
+			a.terminal.printf(language, "%s %s\n", "%s %s\n", label, event.Path)
+		}
 	}
 	a.terminal.printf(language, "恢复完成：%s\n", "Restore complete: %s\n", profile.SourceDir)
 	return 0
+}
+
+func (a *App) chooseRestoreMode(cfg *config.Config, merge, yes bool) (backup.RestoreMode, error) {
+	if merge {
+		return backup.RestoreMerge, nil
+	}
+	if yes || !a.TTY {
+		if cfg.RestoreMode == config.RestoreMerge {
+			return backup.RestoreMerge, nil
+		}
+		return backup.RestoreReplace, nil
+	}
+	switch cfg.RestoreMode {
+	case config.RestoreReplace:
+		return backup.RestoreReplace, nil
+	case config.RestoreMerge:
+		return backup.RestoreMerge, nil
+	}
+
+	defaultChoice := 1
+	a.terminal.printf(cfg.Language,
+		"请选择恢复方式：\n1. 完整替换（删除归档外文件）\n2. 合并覆盖（保留未涉及条目，冲突路径整体替换）\n",
+		"Select restore mode:\n1. Replace completely (delete files outside the archive)\n2. Merge (keep unrelated entries and replace conflicting paths entirely)\n")
+	choice, err := a.terminal.choose(cfg.Language, "恢复方式", "Restore mode", 2, defaultChoice)
+	if err != nil {
+		return "", err
+	}
+	mode := backup.RestoreReplace
+	if choice == 2 {
+		mode = backup.RestoreMerge
+	}
+
+	if !cfg.RestoreModeConfigured() {
+		save, err := a.terminal.confirm(cfg.Language,
+			"是否将所选恢复方式保存为默认值？",
+			"Save the selected restore mode as the default?", true)
+		if err != nil {
+			return "", err
+		}
+		cfg.RestoreMode = config.RestoreAsk
+		if save {
+			cfg.RestoreMode = string(mode)
+		}
+		saved, err := config.Load(a.ConfigPath)
+		if err != nil {
+			return "", err
+		}
+		saved.RestoreMode = cfg.RestoreMode
+		if err := config.Save(a.ConfigPath, saved); err != nil {
+			return "", err
+		}
+	}
+	return mode, nil
+}
+
+func validateRestorePreflight(targetDir string, mode backup.RestoreMode) error {
+	inspection, err := backup.InspectRestoreTarget(targetDir)
+	if err != nil {
+		return err
+	}
+	return inspection.Validate(mode)
 }
 
 func (a *App) selectProfile(cfg config.Config, requested string) (config.Profile, error) {

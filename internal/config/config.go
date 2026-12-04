@@ -25,16 +25,22 @@ const (
 	LanguageEnglish = "en-US"
 	AuthBasic       = "basic"
 	AuthDigest      = "digest"
+	RestoreReplace  = "replace"
+	RestoreMerge    = "merge"
+	RestoreAsk      = "ask"
 )
 
 var profileNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 type Config struct {
-	Language string        `yaml:"language"`
-	WebDAV   WebDAVConfig  `yaml:"webdav"`
-	Storage  StorageConfig `yaml:"storage"`
-	Archive  ArchiveConfig `yaml:"archive"`
-	Profiles []Profile     `yaml:"profiles"`
+	Language    string        `yaml:"language"`
+	RestoreMode string        `yaml:"restore_mode"`
+	WebDAV      WebDAVConfig  `yaml:"webdav"`
+	Storage     StorageConfig `yaml:"storage"`
+	Archive     ArchiveConfig `yaml:"archive"`
+	Profiles    []Profile     `yaml:"profiles"`
+
+	restoreModeSet bool
 }
 
 type WebDAVConfig struct {
@@ -64,7 +70,8 @@ type Profile struct {
 
 func Defaults() Config {
 	return Config{
-		Language: LanguageChinese,
+		Language:    LanguageChinese,
+		RestoreMode: RestoreAsk,
 		WebDAV: WebDAVConfig{
 			Auth:       AuthBasic,
 			RemoteRoot: "/backup",
@@ -110,8 +117,13 @@ func Load(path string) (Config, error) {
 	}
 	defer file.Close()
 
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+
 	cfg := Defaults()
-	decoder := yaml.NewDecoder(file)
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
@@ -124,6 +136,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 
+	cfg.restoreModeSet = hasTopLevelKey(data, "restore_mode")
 	cfg.Normalize()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -197,6 +210,10 @@ func (c *Config) Normalize() {
 	if c.Language == "" {
 		c.Language = LanguageChinese
 	}
+	c.RestoreMode = strings.ToLower(strings.TrimSpace(c.RestoreMode))
+	if c.RestoreMode == "" {
+		c.RestoreMode = RestoreAsk
+	}
 	c.WebDAV.BaseURL = strings.TrimRight(c.WebDAV.BaseURL, "/")
 	c.WebDAV.Auth = strings.ToLower(strings.TrimSpace(c.WebDAV.Auth))
 	if c.WebDAV.Auth == "" {
@@ -217,6 +234,9 @@ func (c *Config) Normalize() {
 func (c Config) Validate() error {
 	if c.Language != LanguageChinese && c.Language != LanguageEnglish {
 		return fmt.Errorf("language must be %q or %q", LanguageChinese, LanguageEnglish)
+	}
+	if c.RestoreMode != RestoreReplace && c.RestoreMode != RestoreMerge && c.RestoreMode != RestoreAsk {
+		return fmt.Errorf("restore_mode must be %q, %q, or %q", RestoreReplace, RestoreMerge, RestoreAsk)
 	}
 	if c.WebDAV.Auth != AuthBasic && c.WebDAV.Auth != AuthDigest {
 		return fmt.Errorf("webdav.auth must be %q or %q", AuthBasic, AuthDigest)
@@ -265,6 +285,10 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c Config) RestoreModeConfigured() bool {
+	return c.restoreModeSet
 }
 
 func (c Config) ValidateForExecution(profile Profile) error {
@@ -333,6 +357,23 @@ func validRemotePath(value string) bool {
 		}
 	}
 	return true
+}
+
+func hasTopLevelKey(data []byte, key string) bool {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil || len(document.Content) == 0 {
+		return false
+	}
+	root := document.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return false
+	}
+	for index := 0; index+1 < len(root.Content); index += 2 {
+		if root.Content[index].Value == key {
+			return true
+		}
+	}
+	return false
 }
 
 func ensureMode(path string, mode os.FileMode) error {

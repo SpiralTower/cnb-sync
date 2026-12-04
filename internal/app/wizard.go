@@ -68,6 +68,28 @@ func (a *App) configure(cfg *config.Config) int {
 	if cfg.Archive.Password, err = a.terminal.secret(language, "默认归档密码", "Default archive password", cfg.Archive.Password); err != nil {
 		return a.commandFailure(language, err)
 	}
+	modeDefault := 3
+	switch cfg.RestoreMode {
+	case config.RestoreReplace:
+		modeDefault = 1
+	case config.RestoreMerge:
+		modeDefault = 2
+	}
+	a.terminal.printf(language,
+		"默认恢复方式：1. 完整替换  2. 合并覆盖  3. 每次询问\n",
+		"Default restore mode: 1. Replace  2. Merge  3. Ask each time\n")
+	modeChoice, err := a.terminal.choose(language, "默认恢复方式", "Default restore mode", 3, modeDefault)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	switch modeChoice {
+	case 1:
+		cfg.RestoreMode = config.RestoreReplace
+	case 2:
+		cfg.RestoreMode = config.RestoreMerge
+	default:
+		cfg.RestoreMode = config.RestoreAsk
+	}
 
 	if code := a.editProfiles(cfg); code != 0 {
 		return code

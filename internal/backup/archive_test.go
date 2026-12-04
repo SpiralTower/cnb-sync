@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,41 @@ func TestCreateExtractRoundTripPreservesTreeMetadataAndSymlinks(t *testing.T) {
 	assertLinkTime(t, filepath.Join(destination, "nested", "link"), symlinkTime)
 }
 
+func TestCreateEncryptedArchiveRejectsReservedTransactionPaths(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		sourceName string
+		nested     string
+	}{
+		"source root": {
+			sourceName: ".cnb-sync-txn-app",
+		},
+		"nested path": {
+			sourceName: "app",
+			nested:     ".cnb-sync-txn-old",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			source := filepath.Join(base, "source", test.sourceName)
+			mustMkdir(t, source, 0o755)
+			if test.nested != "" {
+				mustMkdir(t, filepath.Join(source, test.nested), 0o700)
+			}
+			archivePath := filepath.Join(base, "archive.age")
+			err := CreateEncryptedArchive(source, "app", "secret", archivePath)
+			if err == nil || !strings.Contains(err.Error(), "reserved transaction") {
+				t.Fatalf("CreateEncryptedArchive() error = %v, want reserved transaction path error", err)
+			}
+			if _, statErr := os.Stat(archivePath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("archive was published despite validation error: %v", statErr)
+			}
+		})
+	}
+}
+
 func TestRestoreFullyReplacesExistingTarget(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -87,7 +123,7 @@ func TestRestoreFullyReplacesExistingTarget(t *testing.T) {
 	mustMkdir(t, target, 0o755)
 	writeFile(t, filepath.Join(target, "current.txt"), []byte("old"), 0o600)
 	writeFile(t, filepath.Join(target, "stale.txt"), []byte("stale"), 0o600)
-	if err := Restore(archivePath, target, "secret"); err != nil {
+	if err := Restore(archivePath, target, "secret", RestoreOptions{Mode: RestoreReplace}); err != nil {
 		t.Fatalf("Restore() error = %v", err)
 	}
 	readFileEqual(t, filepath.Join(target, "current.txt"), []byte("current"))
@@ -108,7 +144,7 @@ func TestRestoreCreatesMissingTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(base, "new", "parent", "app")
-	if err := Restore(archivePath, target, "secret"); err != nil {
+	if err := Restore(archivePath, target, "secret", RestoreOptions{Mode: RestoreReplace}); err != nil {
 		t.Fatalf("Restore() error = %v", err)
 	}
 	readFileEqual(t, filepath.Join(target, "file"), []byte("data"))
@@ -128,14 +164,14 @@ func TestRestoreWrongPasswordAndCorruptArchiveLeaveTargetUntouched(t *testing.T)
 	mustMkdir(t, target, 0o755)
 	writeFile(t, filepath.Join(target, "sentinel"), []byte("keep"), 0o644)
 
-	if err := Restore(archivePath, target, "wrong"); err == nil {
+	if err := Restore(archivePath, target, "wrong", RestoreOptions{Mode: RestoreReplace}); err == nil {
 		t.Fatal("Restore() accepted wrong password")
 	}
 	readFileEqual(t, filepath.Join(target, "sentinel"), []byte("keep"))
 
 	corrupt := filepath.Join(base, "corrupt.age")
 	writeFile(t, corrupt, []byte("not an age archive"), 0o600)
-	if err := Restore(corrupt, target, "secret"); err == nil {
+	if err := Restore(corrupt, target, "secret", RestoreOptions{Mode: RestoreReplace}); err == nil {
 		t.Fatal("Restore() accepted corrupt archive")
 	}
 	readFileEqual(t, filepath.Join(target, "sentinel"), []byte("keep"))

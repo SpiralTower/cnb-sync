@@ -24,8 +24,37 @@ type directoryEntryMetadata struct {
 	modTime time.Time
 }
 
-// Restore decrypts and fully replaces targetDir with the archive content.
-func Restore(encryptedPath, targetDir, password string) error {
+type RestoreMode string
+
+const (
+	RestoreReplace RestoreMode = "replace"
+	RestoreMerge   RestoreMode = "merge"
+)
+
+type RestoreAction string
+
+const (
+	RestoreActionNew       RestoreAction = "new"
+	RestoreActionOverwrite RestoreAction = "overwrite"
+	RestoreActionMerge     RestoreAction = "merge"
+)
+
+type RestoreEvent struct {
+	Path   string
+	Action RestoreAction
+}
+
+type RestoreOptions struct {
+	Mode   RestoreMode
+	OnItem func(RestoreEvent)
+}
+
+type archiveManifest struct {
+	directories []directoryEntryMetadata
+}
+
+// Restore decrypts and restores targetDir according to options.
+func Restore(encryptedPath, targetDir, password string, options RestoreOptions) error {
 	if password == "" {
 		return errors.New("archive password is required")
 	}
@@ -33,10 +62,30 @@ func Restore(encryptedPath, targetDir, password string) error {
 	if !filepath.IsAbs(targetDir) || targetDir == "/" {
 		return errors.New("restore target must be an absolute path other than /")
 	}
+	if options.Mode != RestoreReplace && options.Mode != RestoreMerge {
+		return fmt.Errorf("unsupported restore mode %q", options.Mode)
+	}
+
+	inspection, err := InspectRestoreTarget(targetDir)
+	if err != nil {
+		return err
+	}
+	if err := inspection.Validate(options.Mode); err != nil {
+		return err
+	}
+
 	parent := filepath.Dir(targetDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return fmt.Errorf("create restore parent: %w", err)
 	}
+
+	if options.Mode == RestoreMerge && inspection.Exists {
+		return restoreMerge(encryptedPath, targetDir, password, options.OnItem, osDirectoryOps{})
+	}
+	if options.Mode == RestoreReplace && inspection.IsMountPoint {
+		return restoreMountPointReplace(encryptedPath, targetDir, password, osDirectoryOps{})
+	}
+
 	candidate, err := os.MkdirTemp(parent, "."+filepath.Base(targetDir)+".restore-*")
 	if err != nil {
 		return fmt.Errorf("create restore candidate: %w", err)
@@ -46,14 +95,43 @@ func Restore(encryptedPath, targetDir, password string) error {
 	if err := ExtractTo(encryptedPath, candidate, password); err != nil {
 		return err
 	}
+	if options.Mode == RestoreMerge {
+		events, err := collectNewEvents(candidate)
+		if err != nil {
+			return err
+		}
+		if err := swapDirectory(candidate, targetDir, osDirectoryOps{}); err != nil {
+			return err
+		}
+		notifyEvents(events, options.OnItem)
+		return nil
+	}
+
 	if err := swapDirectory(candidate, targetDir, osDirectoryOps{}); err != nil {
-		return err
+		if !errors.Is(err, unix.EBUSY) {
+			return err
+		}
+		refreshed, inspectErr := InspectRestoreTarget(targetDir)
+		if inspectErr != nil {
+			return err
+		}
+		if !refreshed.IsMountPoint {
+			return err
+		}
+		if err := os.RemoveAll(candidate); err != nil {
+			return fmt.Errorf("discard parent-directory restore candidate after EBUSY: %w", err)
+		}
+		return restoreMountPointReplace(encryptedPath, targetDir, password, osDirectoryOps{})
 	}
 	return nil
 }
 
 // ExtractTo validates and extracts an archive into an existing empty directory.
 func ExtractTo(encryptedPath, destination, password string) error {
+	return extractTo(encryptedPath, destination, password, nil)
+}
+
+func extractTo(encryptedPath, destination, password string, manifest *archiveManifest) error {
 	if password == "" {
 		return errors.New("archive password is required")
 	}
@@ -112,6 +190,9 @@ func ExtractTo(encryptedPath, destination, password string) error {
 		}
 		if _, duplicate := explicit[cleanName]; duplicate {
 			return fmt.Errorf("archive contains duplicate path %s", cleanName)
+		}
+		if containsTransactionPath(cleanName) {
+			return fmt.Errorf("archive contains reserved transaction path %s", cleanName)
 		}
 		explicit[cleanName] = struct{}{}
 		if cleanName == rootName && header.Typeflag != tar.TypeDir {
@@ -211,6 +292,9 @@ func ExtractTo(encryptedPath, destination, password string) error {
 	}
 	if err := gzipReader.Close(); err != nil {
 		return fmt.Errorf("close gzip archive: %w", err)
+	}
+	if manifest != nil {
+		manifest.directories = append([]directoryEntryMetadata(nil), directories...)
 	}
 	return nil
 }
