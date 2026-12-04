@@ -15,13 +15,25 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"gopkg.in/yaml.v3"
 )
 
 const archiveTimeLayout = "20060102T150405Z"
 
+const (
+	archiveManifestVersion = 1
+	archiveManifestName    = "manifest.yaml"
+)
+
 var archiveNamePattern = regexp.MustCompile(`^(.+)_([0-9]{8}T[0-9]{6}Z)\.tar\.gz\.age$`)
 
 var archiveScryptWorkFactor = 18
+
+type archiveManifest struct {
+	Version    int      `yaml:"version"`
+	Profile    string   `yaml:"profile"`
+	SourceDirs []string `yaml:"source_dirs"`
+}
 
 func ArchiveName(profile string, at time.Time) string {
 	return fmt.Sprintf("%s_%s.tar.gz.age", profile, at.UTC().Format(archiveTimeLayout))
@@ -41,17 +53,22 @@ func ParseArchiveName(profile, name string) (time.Time, bool) {
 
 // CreateEncryptedArchive writes a gzip-compressed tar archive directly through
 // age encryption. No plaintext archive is written to disk.
-func CreateEncryptedArchive(sourceDir, profile, password, destination string) error {
-	if sourceDir == "" || profile == "" || password == "" || destination == "" {
-		return errors.New("source directory, profile, password, and destination are required")
+func CreateEncryptedArchive(sourceDirs []string, profile, password, destination string) error {
+	if len(sourceDirs) == 0 || profile == "" || password == "" || destination == "" {
+		return errors.New("source directories, profile, password, and destination are required")
 	}
-	sourceDir = filepath.Clean(sourceDir)
-	info, err := os.Stat(sourceDir)
+	sourceDirs, err := validateArchiveSourceDirs(sourceDirs)
 	if err != nil {
-		return fmt.Errorf("inspect source directory: %w", err)
+		return err
 	}
-	if !info.IsDir() {
-		return errors.New("source_dir is not a directory")
+	manifest := archiveManifest{
+		Version:    archiveManifestVersion,
+		Profile:    profile,
+		SourceDirs: append([]string(nil), sourceDirs...),
+	}
+	manifestData, err := yaml.Marshal(manifest)
+	if err != nil {
+		return fmt.Errorf("encode archive manifest: %w", err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
@@ -82,7 +99,7 @@ func CreateEncryptedArchive(sourceDir, profile, password, destination string) er
 	gzipWriter := gzip.NewWriter(ageWriter)
 	tarWriter := tar.NewWriter(gzipWriter)
 
-	if err := writeTar(tarWriter, sourceDir); err != nil {
+	if err := writeArchiveContents(tarWriter, sourceDirs, manifestData); err != nil {
 		_ = tarWriter.Close()
 		_ = gzipWriter.Close()
 		_ = ageWriter.Close()
@@ -116,12 +133,52 @@ func CreateEncryptedArchive(sourceDir, profile, password, destination string) er
 	return nil
 }
 
-func writeTar(writer *tar.Writer, sourceDir string) error {
-	sourceDir = filepath.Clean(sourceDir)
-	rootName := filepath.Base(sourceDir)
-	if isTransactionName(rootName) {
-		return fmt.Errorf("source directory has reserved transaction name %s", rootName)
+func writeArchiveContents(writer *tar.Writer, sourceDirs []string, manifestData []byte) error {
+	rootHeader := &tar.Header{
+		Name:     "archive/",
+		Typeflag: tar.TypeDir,
+		Mode:     0o700,
+		ModTime:  time.Now(),
+		Format:   tar.FormatPAX,
 	}
+	if err := writer.WriteHeader(rootHeader); err != nil {
+		return fmt.Errorf("write archive root header: %w", err)
+	}
+	manifestHeader := &tar.Header{
+		Name:     "archive/" + archiveManifestName,
+		Typeflag: tar.TypeReg,
+		Mode:     0o600,
+		Size:     int64(len(manifestData)),
+		ModTime:  time.Now(),
+		Format:   tar.FormatPAX,
+	}
+	if err := writer.WriteHeader(manifestHeader); err != nil {
+		return fmt.Errorf("write archive manifest header: %w", err)
+	}
+	if _, err := writer.Write(manifestData); err != nil {
+		return fmt.Errorf("write archive manifest: %w", err)
+	}
+	sourcesHeader := &tar.Header{
+		Name:     "archive/sources/",
+		Typeflag: tar.TypeDir,
+		Mode:     0o700,
+		ModTime:  time.Now(),
+		Format:   tar.FormatPAX,
+	}
+	if err := writer.WriteHeader(sourcesHeader); err != nil {
+		return fmt.Errorf("write sources directory header: %w", err)
+	}
+	for index, sourceDir := range sourceDirs {
+		archivePath := path.Join("archive", "sources", fmt.Sprintf("%04d", index))
+		if err := writeTarTree(writer, sourceDir, archivePath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeTarTree(writer *tar.Writer, sourceDir, rootName string) error {
+	sourceDir = filepath.Clean(sourceDir)
 
 	rootInfo, err := os.Lstat(sourceDir)
 	if err != nil {
@@ -189,6 +246,55 @@ func writeTar(writer *tar.Writer, sourceDir string) error {
 		return err
 	}
 	return nil
+}
+
+func validateArchiveSourceDirs(sourceDirs []string) ([]string, error) {
+	if len(sourceDirs) == 0 {
+		return nil, errors.New("at least one source directory is required")
+	}
+	result := make([]string, len(sourceDirs))
+	resolvedDirs := make([]string, len(sourceDirs))
+	for index, sourceDir := range sourceDirs {
+		if sourceDir == "" {
+			return nil, fmt.Errorf("source_dirs[%d] must not be empty", index)
+		}
+		sourceDir = filepath.Clean(sourceDir)
+		if !filepath.IsAbs(sourceDir) || sourceDir == "/" {
+			return nil, fmt.Errorf("source_dirs[%d] must be an absolute path other than /", index)
+		}
+		info, err := os.Lstat(sourceDir)
+		if err != nil {
+			return nil, fmt.Errorf("inspect source_dirs[%d]: %w", index, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("source_dirs[%d] must not be a symbolic link", index)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("source_dirs[%d] is not a directory", index)
+		}
+		resolvedDirs[index], err = filepath.EvalSymlinks(sourceDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve source_dirs[%d]: %w", index, err)
+		}
+		result[index] = sourceDir
+	}
+	for i := 0; i < len(result); i++ {
+		for j := 0; j < i; j++ {
+			if archivePathWithin(result[j], result[i]) || archivePathWithin(result[i], result[j]) ||
+				archivePathWithin(resolvedDirs[j], resolvedDirs[i]) || archivePathWithin(resolvedDirs[i], resolvedDirs[j]) {
+				return nil, fmt.Errorf("source directories must not be equal, nested, or symlink aliases: %s and %s", result[j], result[i])
+			}
+		}
+	}
+	return result, nil
+}
+
+func archivePathWithin(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
 }
 
 func writeHeader(writer *tar.Writer, info fs.FileInfo, name, link string) error {

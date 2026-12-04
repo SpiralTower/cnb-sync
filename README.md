@@ -14,7 +14,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/SpiralTower/cnb-sync/main/in
 
 ```yaml
 language: zh-CN
-restore_mode: ask
 webdav:
   base_url: https://example.com/dav
   username: user
@@ -29,14 +28,17 @@ archive:
   password: default-password
 profiles:
   - name: app
-    source_dir: /var/www/app
+    source_dirs:
+      - /var/www/app
+      - /etc/app
+    restore_mode: ask
     remote_dir: /app
     password: ""
 ```
-须注意：
-`profiles[].password` 非空时覆盖全局 `archive.password`。`source_dir` 是上传源目录，也是恢复目标目录。
-`storage.temp_dir` 不能是 `/`，也不能与任何上传的 `source_dir` 相同或位于其内部。
-`restore_mode` 可为 `replace`、`merge` 或 `ask`。缺失或为 `ask` 时，交互式下载会选择恢复方式。
+
+`source_dirs` 是上传源目录列表，也是恢复目标目录列表。可为一个或者多个目录，每个备份项至少需要一个源目录；目录必须是不为 `/` 的绝对路径，不能是符号链接，彼此不能相同、包含或被包含。`storage.temp_dir` 不能是 `/`，也不能位于任何源目录内。
+
+`profiles[].restore_mode` 可为 `replace`、`merge` 或 `ask`，缺失时按 `ask` 处理。`profiles[].password` 非空时覆盖全局 `archive.password`。
 
 ## 命令
 
@@ -54,10 +56,6 @@ cnb-sync --version
 
 ## 恢复行为
 
-完整替换会删除目标中所有归档外条目。普通目录先在目标父目录中建立候选目录，完整校验 age、gzip、tar、路径和符号链接后，通过目录重命名原子替换目标。
+恢复会先校验清单、预检所有目标并完整解包验证归档，之后才开始修改目标。`replace` 对每个目标目录完整替换，删除归档外条目；`merge` 对每个目标递归合并，保留未涉及的归档外条目，类型冲突路径整体替换。
 
-合并覆盖用归档中的文件、符号链接或目录替换同路径的其他类型，目录与目录递归合并；未涉及的归档外目标路径保持不变，但类型冲突路径会被整体替换，例如归档文件替换目标目录时，该目录原有子项也会被删除。合并成功后逐项输出新增、覆盖和合并的目标相对路径，失效事务不会输出成功条目。
-
-当目标本身是挂载点时，恢复不重命名挂载点，而是在目标内使用 `.cnb-sync-txn-*` 暂存区和备份区换入顶层内容，因此挂载点根 inode 保持不变。恢复失败时，新条目移回暂存区、备份条目恢复原路径，并还原被修改的目录元数据。`.cnb-sync-txn-*` 是保留路径，归档不能包含该前缀。
-
-完整替换遇到目标内嵌套挂载点会在移动内容前失败；合并模式允许保留未涉及的嵌套挂载点，但归档路径触及该挂载点或其祖先/子路径时会提前失败。恢复会保留归档内的权限、修改时间和安全相对符号链接，不会跟随目标中的符号链接写出目标目录。
+`replace` 遇到目标内嵌套挂载点会在移动内容前失败；`merge` 允许保留未涉及的嵌套挂载点，但归档路径触及该挂载点或其祖先/子路径时会提前失败。恢复会保留归档内的权限、修改时间和安全相对符号链接，不会跟随目标中的符号链接写出目标目录。

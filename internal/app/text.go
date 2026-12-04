@@ -26,7 +26,8 @@ Usage:
 
 Creates age-encrypted tar.gz backups and stores them on WebDAV.
 --merge keeps unrelated entries outside the archive and replaces conflicting paths entirely.
-Without --merge, restore uses the configured mode or prompts interactively.
+Without --merge, restore uses the profile's replace or merge mode.
+Profiles in ask mode prompt interactively; --yes and non-interactive runs use replace.
 Replace mode deletes files outside the archive.
 `)
 	}
@@ -42,7 +43,8 @@ Replace mode deletes files outside the archive.
 
 创建 age 加密 tar.gz 备份并存储到 WebDAV。
 --merge 保留未涉及的归档外条目，类型冲突路径按归档类型整体替换。
-未指定 --merge 时使用配置的恢复方式，或进行交互选择。
+未指定 --merge 时使用该备份项的 replace 或 merge 恢复方式。
+备份项为 ask 时交互询问；--yes 和非交互运行使用 replace。
 完整替换会删除归档外文件。
 `)
 }

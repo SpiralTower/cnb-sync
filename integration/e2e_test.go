@@ -33,14 +33,18 @@ func TestBinaryUploadListAndRestore(t *testing.T) {
 	server := testutil.NewDAVServer()
 	defer server.Close()
 	source := filepath.Join(base, "source", "app")
+	secondarySource := filepath.Join(base, "source", "config")
 	mustMkdir(t, filepath.Join(source, "nested"), 0o750)
+	mustMkdir(t, secondarySource, 0o700)
 	writeFile(t, filepath.Join(source, "current.txt"), []byte("current"), 0o640)
 	writeFile(t, filepath.Join(source, ".hidden"), []byte("hidden"), 0o600)
 	writeFile(t, filepath.Join(source, "nested", "run.sh"), []byte("#!/bin/sh\n"), 0o751)
 	if err := os.Symlink("../current.txt", filepath.Join(source, "nested", "link")); err != nil {
 		t.Fatal(err)
 	}
+	writeFile(t, filepath.Join(secondarySource, "settings.conf"), []byte("enabled=true\n"), 0o600)
 	before := snapshot(t, source)
+	beforeSecondary := snapshot(t, secondarySource)
 
 	cfg := config.Defaults()
 	cfg.Language = config.LanguageEnglish
@@ -54,9 +58,9 @@ func TestBinaryUploadListAndRestore(t *testing.T) {
 	cfg.Storage.TempDir = filepath.Join(base, "work")
 	cfg.Archive.Password = "archive-secret"
 	cfg.Profiles = []config.Profile{{
-		Name:      "app",
-		SourceDir: source,
-		RemoteDir: "/app",
+		Name:       "app",
+		SourceDirs: []string{source, secondarySource},
+		RemoteDir:  "/app",
 	}}
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
@@ -87,6 +91,8 @@ func TestBinaryUploadListAndRestore(t *testing.T) {
 
 	writeFile(t, filepath.Join(source, "current.txt"), []byte("changed"), 0o600)
 	writeFile(t, filepath.Join(source, "extra.txt"), []byte("extra"), 0o600)
+	writeFile(t, filepath.Join(secondarySource, "extra.conf"), []byte("extra"), 0o600)
+	writeFile(t, filepath.Join(secondarySource, "settings.conf"), []byte("changed"), 0o600)
 	if err := os.Remove(filepath.Join(source, "nested", "run.sh")); err != nil {
 		t.Fatal(err)
 	}
@@ -97,15 +103,22 @@ func TestBinaryUploadListAndRestore(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("restored tree differs\nbefore: %#v\nafter:  %#v", before, after)
 	}
+	if afterSecondary := snapshot(t, secondarySource); !reflect.DeepEqual(beforeSecondary, afterSecondary) {
+		t.Fatalf("restored secondary tree differs\nbefore: %#v\nafter:  %#v", beforeSecondary, afterSecondary)
+	}
 
 	writeFile(t, filepath.Join(source, "current.txt"), []byte("changed again"), 0o600)
 	writeFile(t, filepath.Join(source, "merge-only.txt"), []byte("keep"), 0o600)
+	writeFile(t, filepath.Join(secondarySource, "settings.conf"), []byte("changed again"), 0o600)
+	writeFile(t, filepath.Join(secondarySource, "merge-only.conf"), []byte("keep"), 0o600)
 	output := runBinary("--download", "app", "--merge", "--yes")
 	if !strings.Contains(output, "overwrite current.txt") || !strings.Contains(output, "merge nested") {
 		t.Fatalf("merge output = %q", output)
 	}
 	readFileEqual(t, filepath.Join(source, "current.txt"), []byte("current"))
 	readFileEqual(t, filepath.Join(source, "merge-only.txt"), []byte("keep"))
+	readFileEqual(t, filepath.Join(secondarySource, "settings.conf"), []byte("enabled=true\n"))
+	readFileEqual(t, filepath.Join(secondarySource, "merge-only.conf"), []byte("keep"))
 }
 
 type snapshotEntry struct {

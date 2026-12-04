@@ -48,15 +48,25 @@ func (t *terminal) prompt(language, chinese, english, defaultValue string) (stri
 	} else {
 		t.printf(language, "%s: ", "%s: ", message(language, chinese, english))
 	}
-	line, err := t.in.ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
-		return "", errors.New(message(language, "输入已结束", "input ended"))
+	line, err := t.readLine(language, "", "")
+	if err != nil {
+		return "", err
 	}
-	line = strings.TrimSpace(line)
 	if line == "" {
 		return defaultValue, nil
 	}
 	return line, nil
+}
+
+func (t *terminal) readLine(language, chinese, english string) (string, error) {
+	if chinese != "" || english != "" {
+		t.printf(language, "%s: ", "%s: ", message(language, chinese, english))
+	}
+	line, err := t.in.ReadString('\n')
+	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
+		return "", errors.New(message(language, "输入已结束", "input ended"))
+	}
+	return strings.TrimSpace(line), nil
 }
 
 func (t *terminal) secret(language, chinese, english, current string) (string, error) {
@@ -109,15 +119,19 @@ func (t *terminal) confirm(language, chinese, english string, defaultValue bool)
 }
 
 func (t *terminal) choose(language, chinese, english string, count int, defaultValue int) (int, error) {
+	return t.chooseRange(language, chinese, english, 1, count, defaultValue)
+}
+
+func (t *terminal) chooseRange(language, chinese, english string, minimum, maximum, defaultValue int) (int, error) {
 	for {
 		value, err := t.prompt(language, chinese, english, strconv.Itoa(defaultValue))
 		if err != nil {
 			return 0, err
 		}
 		number, err := strconv.Atoi(value)
-		if err == nil && number >= 1 && number <= count {
+		if err == nil && number >= minimum && number <= maximum {
 			return number, nil
 		}
-		t.errorf(language, "请输入 1 到 %d 之间的序号。\n", "Enter a number from 1 to %d.\n", count)
+		t.errorf(language, "请输入 %d 到 %d 之间的序号。\n", "Enter a number from %d to %d.\n", minimum, maximum)
 	}
 }

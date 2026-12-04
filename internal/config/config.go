@@ -33,14 +33,13 @@ const (
 var profileNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 type Config struct {
-	Language    string        `yaml:"language"`
-	RestoreMode string        `yaml:"restore_mode"`
-	WebDAV      WebDAVConfig  `yaml:"webdav"`
-	Storage     StorageConfig `yaml:"storage"`
-	Archive     ArchiveConfig `yaml:"archive"`
-	Profiles    []Profile     `yaml:"profiles"`
+	Language string        `yaml:"language"`
+	WebDAV   WebDAVConfig  `yaml:"webdav"`
+	Storage  StorageConfig `yaml:"storage"`
+	Archive  ArchiveConfig `yaml:"archive"`
+	Profiles []Profile     `yaml:"profiles"`
 
-	restoreModeSet bool
+	languageSet bool
 }
 
 type WebDAVConfig struct {
@@ -62,16 +61,80 @@ type ArchiveConfig struct {
 }
 
 type Profile struct {
-	Name      string `yaml:"name"`
-	SourceDir string `yaml:"source_dir"`
-	RemoteDir string `yaml:"remote_dir"`
-	Password  string `yaml:"password"`
+	Name        string   `yaml:"name"`
+	SourceDirs  []string `yaml:"source_dirs"`
+	RestoreMode string   `yaml:"restore_mode"`
+	RemoteDir   string   `yaml:"remote_dir"`
+	Password    string   `yaml:"password"`
+}
+
+func (p *Profile) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode {
+		return errors.New("profile must be a mapping")
+	}
+	*p = Profile{}
+	seen := make(map[string]struct{}, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		value := node.Content[i+1]
+		if _, ok := seen[key]; ok {
+			return fmt.Errorf("duplicate profile field %q", key)
+		}
+		seen[key] = struct{}{}
+		switch key {
+		case "name":
+			if err := value.Decode(&p.Name); err != nil {
+				return err
+			}
+		case "source_dirs":
+			if err := decodeSourceDirs(value, &p.SourceDirs); err != nil {
+				return err
+			}
+		case "restore_mode":
+			if err := value.Decode(&p.RestoreMode); err != nil {
+				return err
+			}
+		case "remote_dir":
+			if err := value.Decode(&p.RemoteDir); err != nil {
+				return err
+			}
+		case "password":
+			if err := value.Decode(&p.Password); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("field %s not found in type config.Profile", key)
+		}
+	}
+	return nil
+}
+
+func decodeSourceDirs(node *yaml.Node, target *[]string) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var value string
+		if err := node.Decode(&value); err != nil {
+			return err
+		}
+		*target = []string{value}
+		return nil
+	case yaml.SequenceNode:
+		values := make([]string, len(node.Content))
+		for i, item := range node.Content {
+			if err := item.Decode(&values[i]); err != nil {
+				return fmt.Errorf("source_dirs[%d]: %w", i, err)
+			}
+		}
+		*target = values
+		return nil
+	default:
+		return errors.New("source_dirs must be a string or a list of strings")
+	}
 }
 
 func Defaults() Config {
 	return Config{
-		Language:    LanguageChinese,
-		RestoreMode: RestoreAsk,
+		Language: LanguageChinese,
 		WebDAV: WebDAVConfig{
 			Auth:       AuthBasic,
 			RemoteRoot: "/backup",
@@ -136,7 +199,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
 
-	cfg.restoreModeSet = hasTopLevelKey(data, "restore_mode")
+	cfg.languageSet = hasTopLevelKey(data, "language")
 	cfg.Normalize()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -210,10 +273,6 @@ func (c *Config) Normalize() {
 	if c.Language == "" {
 		c.Language = LanguageChinese
 	}
-	c.RestoreMode = strings.ToLower(strings.TrimSpace(c.RestoreMode))
-	if c.RestoreMode == "" {
-		c.RestoreMode = RestoreAsk
-	}
 	c.WebDAV.BaseURL = strings.TrimRight(c.WebDAV.BaseURL, "/")
 	c.WebDAV.Auth = strings.ToLower(strings.TrimSpace(c.WebDAV.Auth))
 	if c.WebDAV.Auth == "" {
@@ -226,7 +285,15 @@ func (c *Config) Normalize() {
 	c.Storage.TempDir = filepath.Clean(c.Storage.TempDir)
 	for i := range c.Profiles {
 		c.Profiles[i].Name = strings.TrimSpace(c.Profiles[i].Name)
-		c.Profiles[i].SourceDir = filepath.Clean(c.Profiles[i].SourceDir)
+		for j, sourceDir := range c.Profiles[i].SourceDirs {
+			if sourceDir != "" {
+				c.Profiles[i].SourceDirs[j] = filepath.Clean(sourceDir)
+			}
+		}
+		c.Profiles[i].RestoreMode = strings.ToLower(strings.TrimSpace(c.Profiles[i].RestoreMode))
+		if c.Profiles[i].RestoreMode == "" {
+			c.Profiles[i].RestoreMode = RestoreAsk
+		}
 		c.Profiles[i].RemoteDir = normalizeRemotePath(c.Profiles[i].RemoteDir)
 	}
 }
@@ -234,9 +301,6 @@ func (c *Config) Normalize() {
 func (c Config) Validate() error {
 	if c.Language != LanguageChinese && c.Language != LanguageEnglish {
 		return fmt.Errorf("language must be %q or %q", LanguageChinese, LanguageEnglish)
-	}
-	if c.RestoreMode != RestoreReplace && c.RestoreMode != RestoreMerge && c.RestoreMode != RestoreAsk {
-		return fmt.Errorf("restore_mode must be %q, %q, or %q", RestoreReplace, RestoreMerge, RestoreAsk)
 	}
 	if c.WebDAV.Auth != AuthBasic && c.WebDAV.Auth != AuthDigest {
 		return fmt.Errorf("webdav.auth must be %q or %q", AuthBasic, AuthDigest)
@@ -277,8 +341,16 @@ func (c Config) Validate() error {
 			return fmt.Errorf("duplicate profile name %q", profile.Name)
 		}
 		seen[profile.Name] = struct{}{}
-		if err := validateSourceDir(profile.SourceDir); err != nil {
-			return fmt.Errorf("profiles[%d].source_dir: %w", i, err)
+		if err := validateSourceDirs(profile.SourceDirs); err != nil {
+			return fmt.Errorf("profiles[%d].source_dirs: %w", i, err)
+		}
+		for sourceIndex, sourceDir := range profile.SourceDirs {
+			if err := validateTempOutsideSource(c.Storage.TempDir, sourceDir); err != nil {
+				return fmt.Errorf("profiles[%d].source_dirs[%d]: %w", i, sourceIndex, err)
+			}
+		}
+		if profile.RestoreMode != RestoreReplace && profile.RestoreMode != RestoreMerge && profile.RestoreMode != RestoreAsk {
+			return fmt.Errorf("profiles[%d].restore_mode must be %q, %q, or %q", i, RestoreReplace, RestoreMerge, RestoreAsk)
 		}
 		if !validRemotePath(profile.RemoteDir) {
 			return fmt.Errorf("profiles[%d].remote_dir must be an absolute path without dot segments", i)
@@ -287,8 +359,8 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func (c Config) RestoreModeConfigured() bool {
-	return c.restoreModeSet
+func (c Config) LanguageConfigured() bool {
+	return c.languageSet
 }
 
 func (c Config) ValidateForExecution(profile Profile) error {
@@ -325,6 +397,58 @@ func validateSourceDir(path string) error {
 		return errors.New("must not be the filesystem root")
 	}
 	return nil
+}
+
+func validateSourceDirs(paths []string) error {
+	if len(paths) == 0 {
+		return errors.New("must contain at least one directory")
+	}
+	seen := make(map[string]struct{}, len(paths))
+	resolved := make([]string, len(paths))
+	for i, sourceDir := range paths {
+		if err := validateSourceDir(sourceDir); err != nil {
+			return fmt.Errorf("[%d]: %w", i, err)
+		}
+		clean := filepath.Clean(sourceDir)
+		if _, ok := seen[clean]; ok {
+			return fmt.Errorf("duplicate directory %s", clean)
+		}
+		seen[clean] = struct{}{}
+		info, err := os.Lstat(clean)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("[%d] must not be a symbolic link", i)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("[%d] is not a directory", i)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("[%d]: inspect directory: %w", i, err)
+		}
+		resolved[i], err = resolvePathWithExistingPrefix(clean)
+		if err != nil {
+			return fmt.Errorf("[%d]: resolve directory: %w", i, err)
+		}
+	}
+	for i := range paths {
+		for j := i + 1; j < len(paths); j++ {
+			if pathWithin(paths[i], paths[j]) || pathWithin(paths[j], paths[i]) {
+				return fmt.Errorf("directories must not be equal or nested: %s and %s", paths[i], paths[j])
+			}
+			if pathWithin(resolved[i], resolved[j]) || pathWithin(resolved[j], resolved[i]) {
+				return fmt.Errorf("directories resolve to overlapping paths: %s and %s", paths[i], paths[j])
+			}
+		}
+	}
+	return nil
+}
+
+func pathWithin(parent, child string) bool {
+	relative, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(child))
+	if err != nil {
+		return false
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
 }
 
 func validateTempDir(path string) error {
@@ -408,36 +532,41 @@ func ValidateUpload(c Config, profile Profile) error {
 	if err := c.ValidateForExecution(profile); err != nil {
 		return err
 	}
-	if err := validateSourceDir(profile.SourceDir); err != nil {
-		return fmt.Errorf("source_dir: %w", err)
+	if err := validateSourceDirs(profile.SourceDirs); err != nil {
+		return fmt.Errorf("source_dirs: %w", err)
 	}
-	sourceDir := filepath.Clean(profile.SourceDir)
-	info, err := os.Stat(sourceDir)
-	if err != nil {
-		return fmt.Errorf("source directory is not accessible: %w", err)
+	for i, rawSourceDir := range profile.SourceDirs {
+		sourceDir := filepath.Clean(rawSourceDir)
+		info, err := os.Stat(sourceDir)
+		if err != nil {
+			return fmt.Errorf("source_dirs[%d] is not accessible: %w", i, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("source_dirs[%d] is not a directory", i)
+		}
+		rootInfo, err := os.Lstat(sourceDir)
+		if err != nil {
+			return fmt.Errorf("source_dirs[%d] is not accessible: %w", i, err)
+		}
+		if rootInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("source_dirs[%d] must not be a symbolic link", i)
+		}
+		if err := validateTempOutsideSource(c.Storage.TempDir, sourceDir); err != nil {
+			return err
+		}
+		file, err := os.Open(sourceDir)
+		if err != nil {
+			return fmt.Errorf("source_dirs[%d] is not readable: %w", i, err)
+		}
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("source_dirs[%d] close: %w", i, err)
+		}
 	}
-	if !info.IsDir() {
-		return errors.New("source_dir is not a directory")
-	}
-	rootInfo, err := os.Lstat(sourceDir)
-	if err != nil {
-		return fmt.Errorf("source directory is not accessible: %w", err)
-	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 {
-		return errors.New("source_dir must not be a symbolic link")
-	}
-	if err := validateTempOutsideSource(c.Storage.TempDir, sourceDir); err != nil {
-		return err
-	}
-	file, err := os.Open(sourceDir)
-	if err != nil {
-		return fmt.Errorf("source directory is not readable: %w", err)
-	}
-	return file.Close()
+	return nil
 }
 
 func validateTempOutsideSource(tempDir, sourceDir string) error {
-	resolvedSource, err := filepath.EvalSymlinks(sourceDir)
+	resolvedSource, err := resolvePathWithExistingPrefix(sourceDir)
 	if err != nil {
 		return fmt.Errorf("resolve source directory: %w", err)
 	}
@@ -450,7 +579,7 @@ func validateTempOutsideSource(tempDir, sourceDir string) error {
 		return fmt.Errorf("compare storage.temp_dir with source_dir: %w", err)
 	}
 	if relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))) {
-		return errors.New("storage.temp_dir must not be the same as or inside source_dir")
+		return fmt.Errorf("storage.temp_dir must not be the same as or inside source directory %s", sourceDir)
 	}
 	return nil
 }
@@ -484,29 +613,37 @@ func ValidateDownload(c Config, profile Profile) error {
 	if err := c.ValidateForExecution(profile); err != nil {
 		return err
 	}
-	parent := filepath.Dir(profile.SourceDir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return fmt.Errorf("create or access source_dir parent: %w", err)
+	if err := validateSourceDirs(profile.SourceDirs); err != nil {
+		return fmt.Errorf("source_dirs: %w", err)
 	}
-	info, err := os.Stat(parent)
-	if err != nil {
-		return fmt.Errorf("inspect source_dir parent: %w", err)
-	}
-	if !info.IsDir() {
-		return errors.New("source_dir parent is not a directory")
-	}
-	probe, err := os.CreateTemp(parent, ".cnb-sync-write-test-*")
-	if err != nil {
-		return fmt.Errorf("source_dir parent is not writable: %w", err)
-	}
-	probeName := probe.Name()
-	closeErr := probe.Close()
-	removeErr := os.Remove(probeName)
-	if closeErr != nil {
-		return fmt.Errorf("close source_dir write test: %w", closeErr)
-	}
-	if removeErr != nil {
-		return fmt.Errorf("clean source_dir write test: %w", removeErr)
+	for i, targetDir := range profile.SourceDirs {
+		if err := validateTempOutsideSource(c.Storage.TempDir, targetDir); err != nil {
+			return fmt.Errorf("source_dirs[%d]: %w", i, err)
+		}
+		parent := filepath.Dir(filepath.Clean(targetDir))
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return fmt.Errorf("create or access source_dirs[%d] parent: %w", i, err)
+		}
+		info, err := os.Stat(parent)
+		if err != nil {
+			return fmt.Errorf("inspect source_dirs[%d] parent: %w", i, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("source_dirs[%d] parent is not a directory", i)
+		}
+		probe, err := os.CreateTemp(parent, ".cnb-sync-write-test-*")
+		if err != nil {
+			return fmt.Errorf("source_dirs[%d] parent is not writable: %w", i, err)
+		}
+		probeName := probe.Name()
+		closeErr := probe.Close()
+		removeErr := os.Remove(probeName)
+		if closeErr != nil {
+			return fmt.Errorf("close source_dirs[%d] write test: %w", i, closeErr)
+		}
+		if removeErr != nil {
+			return fmt.Errorf("clean source_dirs[%d] write test: %w", i, removeErr)
+		}
 	}
 	return nil
 }

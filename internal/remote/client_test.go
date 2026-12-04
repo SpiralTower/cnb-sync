@@ -28,7 +28,7 @@ func TestBasicUploadListDownloadAndPartCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile := config.Profile{Name: "app", RemoteDir: "/app", SourceDir: "/srv/app"}
+	profile := config.Profile{Name: "app", RemoteDir: "/app", SourceDirs: []string{"/srv/app"}}
 	local := t.TempDir() + "/app_20261203T010203Z.tar.gz.age"
 	data := bytes.Repeat([]byte("archive-data"), 1024)
 	if err := os.WriteFile(local, data, 0o600); err != nil {

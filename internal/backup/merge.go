@@ -28,96 +28,6 @@ type appliedMergeOperation struct {
 	installed bool
 }
 
-func restoreMerge(encryptedPath, targetDir, password string, onItem func(RestoreEvent), ops directoryOps) error {
-	originalRoot, err := snapshotDirectory(targetDir, ".")
-	if err != nil {
-		return err
-	}
-	transaction, err := newContentTransaction(targetDir, ops)
-	if err != nil {
-		return finishPreTransactionFailure(err, originalRoot)
-	}
-	cleanupTransaction := true
-	defer func() {
-		if cleanupTransaction {
-			_ = ops.RemoveAll(transaction.root)
-		}
-	}()
-
-	var manifest archiveManifest
-	if err := extractTo(encryptedPath, transaction.stage, password, &manifest); err != nil {
-		cleanupTransaction = false
-		return finishFailedTransaction(err, transaction, []directoryMetadata{originalRoot})
-	}
-	plan, err := planMerge(transaction.stage, targetDir)
-	if err != nil {
-		cleanupTransaction = false
-		return finishFailedTransaction(err, transaction, []directoryMetadata{originalRoot})
-	}
-	if err := validateMergeMountConflicts(targetDir, plan.events); err != nil {
-		cleanupTransaction = false
-		return finishFailedTransaction(err, transaction, []directoryMetadata{originalRoot})
-	}
-	plan.mergedDirectories = mergeMetadata(manifest, plan.mergedDirectories, targetDir)
-
-	originalDirectories, err := snapshotMergeDirectories(targetDir, plan.mergedDirectories, originalRoot)
-	if err != nil {
-		cleanupTransaction = false
-		return finishFailedTransaction(err, transaction, []directoryMetadata{originalRoot})
-	}
-	if err := validateMergePlan(transaction, targetDir, plan); err != nil {
-		cleanupTransaction = false
-		return finishFailedTransaction(err, transaction, originalDirectories)
-	}
-
-	var applied []appliedMergeOperation
-	for _, operation := range plan.operations {
-		targetPath := filepath.Join(targetDir, filepath.FromSlash(operation.relative))
-		stagePath := filepath.Join(transaction.stage, filepath.FromSlash(operation.relative))
-		backupPath := filepath.Join(transaction.backup, filepath.FromSlash(operation.relative))
-		record := appliedMergeOperation{operation: operation}
-		if operation.targetExists {
-			if err := os.MkdirAll(filepath.Dir(backupPath), 0o700); err != nil {
-				mainErr := fmt.Errorf("create backup parent for %s: %w", operation.relative, err)
-				cleanupTransaction = false
-				return rollbackMergeTransaction(mainErr, transaction, applied, originalDirectories)
-			}
-			if err := ops.Rename(targetPath, backupPath); err != nil {
-				mainErr := fmt.Errorf("back up conflicting path %s: %w", operation.relative, err)
-				cleanupTransaction = false
-				return rollbackMergeTransaction(mainErr, transaction, applied, originalDirectories)
-			}
-			record.backedUp = true
-		}
-		applied = append(applied, record)
-		if err := ops.Rename(stagePath, targetPath); err != nil {
-			mainErr := fmt.Errorf("install merged path %s: %w", operation.relative, err)
-			cleanupTransaction = false
-			return rollbackMergeTransaction(mainErr, transaction, applied, originalDirectories)
-		}
-		applied[len(applied)-1].installed = true
-	}
-
-	if err := applyMergeDirectoryMetadata(plan.mergedDirectories); err != nil {
-		cleanupTransaction = false
-		return rollbackMergeTransaction(err, transaction, applied, originalDirectories)
-	}
-	if err := ops.RemoveAll(transaction.root); err != nil {
-		cleanupTransaction = false
-		return fmt.Errorf("restore completed but transaction cleanup failed: %w", err)
-	}
-	cleanupTransaction = false
-	if err := applyMergeDirectoryMetadata(plan.mergedDirectories[:min(1, len(plan.mergedDirectories))]); err != nil {
-		return fmt.Errorf("restore completed but final root metadata failed: %w", err)
-	}
-	for _, event := range plan.events {
-		if onItem != nil {
-			onItem(event)
-		}
-	}
-	return nil
-}
-
 func planMerge(stage, target string) (mergePlan, error) {
 	var plan mergePlan
 	if err := planMergeDirectory(stage, target, "", &plan); err != nil {
@@ -190,33 +100,23 @@ func appendStageEvents(stagePath, relative string, action RestoreAction, plan *m
 	})
 }
 
-func mergeMetadata(manifest archiveManifest, merged []directoryMetadata, targetDir string) []directoryMetadata {
-	explicit := make(map[string]directoryEntryMetadata, len(manifest.directories))
-	for _, item := range manifest.directories {
-		explicit[item.name] = item
+func mergeDirectoryMetadata(stage, targetDir string, merged []directoryMetadata) ([]directoryMetadata, error) {
+	root, err := snapshotDirectory(stage, ".")
+	if err != nil {
+		return nil, err
 	}
-	result := make([]directoryMetadata, 0, len(merged))
+	root.path = targetDir
+	result := make([]directoryMetadata, 0, len(merged)+1)
+	result = append(result, root)
 	for _, item := range merged {
-		entry, ok := explicit[item.name]
-		if !ok {
-			continue
+		snapshot, err := snapshotDirectory(filepath.Join(stage, filepath.FromSlash(item.name)), item.name)
+		if err != nil {
+			return nil, err
 		}
-		result = append(result, directoryMetadata{
-			name:    item.name,
-			path:    filepath.Join(targetDir, filepath.FromSlash(item.name)),
-			mode:    entry.mode,
-			modTime: entry.modTime,
-		})
+		snapshot.path = filepath.Join(targetDir, filepath.FromSlash(item.name))
+		result = append(result, snapshot)
 	}
-	if root, ok := explicit["."]; ok {
-		result = append([]directoryMetadata{{
-			name:    ".",
-			path:    targetDir,
-			mode:    root.mode,
-			modTime: root.modTime,
-		}}, result...)
-	}
-	return result
+	return result, nil
 }
 
 func snapshotMergeDirectories(targetDir string, metadata []directoryMetadata, originalRoot directoryMetadata) ([]directoryMetadata, error) {
@@ -348,14 +248,6 @@ func rollbackMergeTransaction(mainErr error, transaction *contentTransaction, ap
 	return mainErr
 }
 
-func validateMergeMountConflicts(targetDir string, events []RestoreEvent) error {
-	inspection, err := InspectRestoreTarget(targetDir)
-	if err != nil {
-		return err
-	}
-	return validateMergeMountConflictsWithMounts(targetDir, events, inspection.NestedMountPoints)
-}
-
 func validateMergeMountConflictsWithMounts(targetDir string, events []RestoreEvent, nestedMountPoints []string) error {
 	canonicalTarget, err := canonicalRestorePath(targetDir)
 	if err != nil {
@@ -374,15 +266,6 @@ func validateMergeMountConflictsWithMounts(targetDir string, events []RestoreEve
 		}
 	}
 	return nil
-}
-
-func notifyEvents(events []RestoreEvent, onItem func(RestoreEvent)) {
-	if onItem == nil {
-		return
-	}
-	for _, event := range events {
-		onItem(event)
-	}
 }
 
 func collectNewEvents(stage string) ([]RestoreEvent, error) {

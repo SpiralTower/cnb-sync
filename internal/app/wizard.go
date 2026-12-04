@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -20,7 +21,7 @@ func (a *App) runConfig() int {
 }
 
 func (a *App) configure(cfg *config.Config) int {
-	language, err := a.chooseLanguage(cfg.Language)
+	language, err := a.ensureLanguage(cfg, true)
 	if err != nil {
 		return a.commandFailure(cfg.Language, err)
 	}
@@ -68,28 +69,6 @@ func (a *App) configure(cfg *config.Config) int {
 	if cfg.Archive.Password, err = a.terminal.secret(language, "默认归档密码", "Default archive password", cfg.Archive.Password); err != nil {
 		return a.commandFailure(language, err)
 	}
-	modeDefault := 3
-	switch cfg.RestoreMode {
-	case config.RestoreReplace:
-		modeDefault = 1
-	case config.RestoreMerge:
-		modeDefault = 2
-	}
-	a.terminal.printf(language,
-		"默认恢复方式：1. 完整替换  2. 合并覆盖  3. 每次询问\n",
-		"Default restore mode: 1. Replace  2. Merge  3. Ask each time\n")
-	modeChoice, err := a.terminal.choose(language, "默认恢复方式", "Default restore mode", 3, modeDefault)
-	if err != nil {
-		return a.commandFailure(language, err)
-	}
-	switch modeChoice {
-	case 1:
-		cfg.RestoreMode = config.RestoreReplace
-	case 2:
-		cfg.RestoreMode = config.RestoreMerge
-	default:
-		cfg.RestoreMode = config.RestoreAsk
-	}
 
 	if code := a.editProfiles(cfg); code != 0 {
 		return code
@@ -100,6 +79,50 @@ func (a *App) configure(cfg *config.Config) int {
 	}
 	a.terminal.printf(language, "配置已保存：%s\n", "Configuration saved: %s\n", a.ConfigPath)
 	return 0
+}
+
+func (a *App) ensureLanguage(cfg *config.Config, persist bool) (string, error) {
+	if cfg.LanguageConfigured() {
+		return cfg.Language, nil
+	}
+	language := config.LanguageChinese
+	if a.TTY {
+		chosen, err := a.chooseLanguage(cfg.Language)
+		if err != nil {
+			return "", err
+		}
+		language = chosen
+	}
+	cfg.Language = language
+	if persist && a.TTY {
+		if err := config.Save(a.ConfigPath, *cfg); err != nil {
+			return "", err
+		}
+		saved, err := config.Load(a.ConfigPath)
+		if err != nil {
+			return "", err
+		}
+		*cfg = saved
+	}
+	return language, nil
+}
+
+func (a *App) switchLanguage(cfg *config.Config) (string, error) {
+	language, err := a.chooseLanguage(cfg.Language)
+	if err != nil {
+		return "", err
+	}
+	cfg.Language = language
+	if err := config.Save(a.ConfigPath, *cfg); err != nil {
+		return "", err
+	}
+	saved, err := config.Load(a.ConfigPath)
+	if err != nil {
+		return "", err
+	}
+	*cfg = saved
+	a.terminal.printf(language, "语言已切换。\n", "Language switched.\n")
+	return language, nil
 }
 
 func (a *App) chooseLanguage(defaultLanguage string) (string, error) {
@@ -144,7 +167,7 @@ func (a *App) editProfiles(cfg *config.Config) int {
 		}
 		for index, profile := range cfg.Profiles {
 			a.terminal.printf("%d. %s -> %s %s\n", "%d. %s -> %s %s\n", "%d. %s -> %s %s\n",
-				index+1, profile.Name, profile.SourceDir, profile.RemoteDir)
+				index+1, profile.Name, strings.Join(profile.SourceDirs, ", "), profile.RemoteDir)
 		}
 		a.terminal.printf(language, "1. 添加  2. 编辑  3. 删除  4. 完成\n", "1. Add  2. Edit  3. Delete  4. Finish\n")
 		choice, err := a.terminal.choose(language, "操作", "Action", 4, 4)
@@ -198,7 +221,7 @@ func (a *App) promptProfile(language string, current config.Profile) (config.Pro
 	if err != nil {
 		return config.Profile{}, err
 	}
-	current.SourceDir, err = a.required(language, "源目录（绝对路径）", "Source directory (absolute path)", current.SourceDir)
+	current.SourceDirs, err = a.promptSourceDirs(language, current.SourceDirs)
 	if err != nil {
 		return config.Profile{}, err
 	}
@@ -215,11 +238,97 @@ func (a *App) promptProfile(language string, current config.Profile) (config.Pro
 		return config.Profile{}, err
 	}
 
-	profileCopy := current
-	profileCopy.SourceDir = filepath.Clean(profileCopy.SourceDir)
-	if !filepath.IsAbs(profileCopy.SourceDir) || profileCopy.SourceDir == "/" {
-		return config.Profile{}, errors.New(message(language,
-			"源目录必须是绝对路径且不能是 /", "source directory must be absolute and cannot be /"))
+	modeDefault := 1
+	if current.RestoreMode == config.RestoreMerge {
+		modeDefault = 2
+	}
+	a.terminal.printf(language, "该备份项恢复方式：1. 完整替换  2. 合并覆盖\n",
+		"Restore mode for this profile: 1. Replace  2. Merge\n")
+	modeChoice, err := a.terminal.choose(language, "恢复方式", "Restore mode", 2, modeDefault)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	selectedMode := config.RestoreReplace
+	if modeChoice == 2 {
+		selectedMode = config.RestoreMerge
+	}
+	askEachTime, err := a.terminal.confirm(language,
+		"是否每次询问恢复模式？", "Ask for the restore mode every time?", true)
+	if err != nil {
+		return config.Profile{}, err
+	}
+	current.RestoreMode = selectedMode
+	if askEachTime {
+		current.RestoreMode = config.RestoreAsk
 	}
 	return current, nil
+}
+
+func (a *App) promptSourceDirs(language string, current []string) ([]string, error) {
+	for {
+		var result []string
+		if len(current) > 0 {
+			a.terminal.printf(language, "源目录 [%s]: ", "Source directories [%s]: ", strings.Join(current, ", "))
+			value, err := a.terminal.readLine(language, "", "")
+			if err != nil {
+				return nil, err
+			}
+			if value == "" {
+				return append([]string(nil), current...), nil
+			}
+			result = append(result, filepath.Clean(value))
+		}
+
+		a.terminal.printf(language, "继续逐行输入源目录，每行一个绝对路径，空行结束。\n",
+			"Continue entering one absolute source directory per line. Finish with a blank line.\n")
+		for {
+			value, err := a.terminal.readLine(language, "源目录", "Source directory")
+			if err != nil {
+				return nil, err
+			}
+			if value == "" {
+				if len(result) == 0 {
+					a.terminal.errorf(language, "至少需要一个源目录。\n", "At least one source directory is required.\n")
+					break
+				}
+				if err := validatePromptSourceDirs(language, result); err != nil {
+					a.terminal.errorf(language, "%v\n", "%v\n", sanitizeError(err))
+					break
+				}
+				return result, nil
+			}
+			result = append(result, filepath.Clean(value))
+		}
+	}
+}
+
+func validatePromptSourceDirs(language string, sourceDirs []string) error {
+	seen := make(map[string]struct{}, len(sourceDirs))
+	for _, sourceDir := range sourceDirs {
+		if !filepath.IsAbs(sourceDir) || sourceDir == "/" {
+			return fmt.Errorf(message(language,
+				"源目录必须是绝对路径且不能是 /：%s", "source directory must be absolute and cannot be /: %s"), sourceDir)
+		}
+		clean := filepath.Clean(sourceDir)
+		if _, ok := seen[clean]; ok {
+			return errors.New(message(language,
+				"源目录不能重复", "source directories must not be duplicated"))
+		}
+		for previous := range seen {
+			if promptPathWithin(previous, clean) || promptPathWithin(clean, previous) {
+				return errors.New(message(language,
+					"源目录不能相同或互相嵌套", "source directories must not be equal or nested"))
+			}
+		}
+		seen[clean] = struct{}{}
+	}
+	return nil
+}
+
+func promptPathWithin(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
 }

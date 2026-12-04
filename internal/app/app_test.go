@@ -50,9 +50,9 @@ func TestExplicitCommandsEndToEnd(t *testing.T) {
 	cfg.Storage.TempDir = filepath.Join(base, "work")
 	cfg.Archive.Password = "archive-secret"
 	cfg.Profiles = []config.Profile{{
-		Name:      "app",
-		SourceDir: source,
-		RemoteDir: "/app",
+		Name:       "app",
+		SourceDirs: []string{source},
+		RemoteDir:  "/app",
 	}}
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
@@ -113,7 +113,7 @@ func TestExplicitCommandsEndToEnd(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("merge download code = %d, stderr = %q", code, errOutput)
 	}
-	if !strings.Contains(output, "overwrite current.txt") || !strings.Contains(output, "merge nested") {
+	if !strings.Contains(output, source+" overwrite current.txt") || !strings.Contains(output, source+" merge nested") {
 		t.Fatalf("merge item output = %q", output)
 	}
 	readAppFileEqual(t, filepath.Join(source, "current.txt"), []byte("current"))
@@ -125,7 +125,46 @@ func TestExplicitCommandsEndToEnd(t *testing.T) {
 	}
 }
 
-func TestBareCommandSelectsLanguageAndUsesConfig(t *testing.T) {
+func TestBareCommandUsesConfiguredLanguageWithoutPrompt(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV.BaseURL = "https://example.com/dav"
+	cfg.WebDAV.Username = "user"
+	cfg.Archive.Password = "secret"
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{source}, RemoteDir: "/app"}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	input := strings.NewReader("\n0\n")
+	var out, errOut bytes.Buffer
+	application := New("test", input, &out, &errOut, true)
+	application.ConfigPath = configPath
+	code := application.Run(nil)
+	if code != 0 {
+		t.Fatalf("Run() code = %d, stderr = %q", code, errOut.String())
+	}
+	if strings.Contains(out.String(), "Select language") {
+		t.Fatalf("bare command prompted for a configured language: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "Select an operation") || !strings.Contains(out.String(), "0. Exit") {
+		t.Fatalf("output did not use selected English language: %q", out.String())
+	}
+	reloaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Language != config.LanguageEnglish {
+		t.Fatalf("bare command changed persisted language to %q", reloaded.Language)
+	}
+}
+
+func TestBareMenuPromptsForMissingLanguageAndPersistsIt(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	source := filepath.Join(base, "source", "app")
@@ -135,28 +174,149 @@ func TestBareCommandSelectsLanguageAndUsesConfig(t *testing.T) {
 	cfg.WebDAV.BaseURL = "https://example.com/dav"
 	cfg.WebDAV.Username = "user"
 	cfg.Archive.Password = "secret"
-	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: source, RemoteDir: "/app"}}
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{source}, RemoteDir: "/app"}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	removeTopLevelLanguage(t, configPath)
+
+	input := strings.NewReader("2\n\n0\n")
+	var out, errOut bytes.Buffer
+	application := New("test", input, &out, &errOut, true)
+	application.ConfigPath = configPath
+	if code := application.Run(nil); code != 0 {
+		t.Fatalf("Run() code = %d, stderr = %q", code, errOut.String())
+	}
+	if got := strings.Count(out.String(), "请选择语言"); got != 1 {
+		t.Fatalf("language prompts = %d, output = %q", got, out.String())
+	}
+	if !strings.Contains(out.String(), "Select an operation") {
+		t.Fatalf("menu did not use the selected language: %q", out.String())
+	}
+	reloaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Language != config.LanguageEnglish || !reloaded.LanguageConfigured() {
+		t.Fatalf("persisted language = %q, configured = %v", reloaded.Language, reloaded.LanguageConfigured())
+	}
+}
+
+func TestConfigPersistsMissingLanguageBeforePromptsComplete(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	removeTopLevelLanguage(t, configPath)
+
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader("2\n"), &out, &errOut, true)
+	application.ConfigPath = configPath
+	if code := application.Run([]string{"--config"}); code == 0 {
+		t.Fatal("config command unexpectedly completed after input ended")
+	}
+	reloaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Language != config.LanguageEnglish || !reloaded.LanguageConfigured() {
+		t.Fatalf("language was not persisted immediately: %q configured=%v", reloaded.Language, reloaded.LanguageConfigured())
+	}
+}
+
+func TestExplicitCommandWithMissingLanguageUsesChineseWithoutWriting(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV.BaseURL = "https://example.com/dav"
+	cfg.WebDAV.Username = "user"
+	cfg.Archive.Password = "secret"
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{source}, RemoteDir: "/app"}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	removeTopLevelLanguage(t, configPath)
+	before, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader(""), &out, &errOut, false)
+	application.ConfigPath = configPath
+	if code := application.Run([]string{"--list"}); code == 0 {
+		t.Fatal("explicit command without a profile unexpectedly succeeded")
+	}
+	if strings.Contains(out.String(), "Select language") || !strings.Contains(errOut.String(), "必须指定备份项") {
+		t.Fatalf("output = %q, stderr = %q", out.String(), errOut.String())
+	}
+	after, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatal("explicit command wrote the missing language back to config")
+	}
+}
+
+func TestMenuSwitchLanguagePersistsAndChangesSession(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV.BaseURL = "https://example.com/dav"
+	cfg.WebDAV.Username = "user"
+	cfg.Archive.Password = "secret"
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{source}, RemoteDir: "/app"}}
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
 
-	input := strings.NewReader("2\n\n5\n")
+	input := strings.NewReader("\n5\n1\n0\n")
 	var out, errOut bytes.Buffer
 	application := New("test", input, &out, &errOut, true)
 	application.ConfigPath = configPath
-	code := application.Run(nil)
-	if code != 0 {
-		t.Fatalf("Run() code = %d, stderr = %q", code, errOut.String())
+	if code := application.Run(nil); code != 0 {
+		t.Fatalf("Run() code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
 	}
-	if !strings.Contains(out.String(), "Select an operation") || !strings.Contains(out.String(), "5. Exit") {
-		t.Fatalf("output did not use selected English language: %q", out.String())
+	if got := strings.Count(out.String(), "请选择操作"); got != 1 {
+		t.Fatalf("menu did not switch to Chinese after language change: %q", out.String())
 	}
 	reloaded, err := config.Load(configPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reloaded.Language != config.LanguageChinese {
-		t.Fatalf("bare language selection changed persisted language to %q", reloaded.Language)
+		t.Fatalf("switched language = %q", reloaded.Language)
+	}
+	if !reflect.DeepEqual(reloaded.Profiles, cfg.Profiles) {
+		t.Fatalf("language switch changed profiles: %#v", reloaded.Profiles)
+	}
+}
+
+func TestMenuEmptyInputExitsByDefault(t *testing.T) {
+	t.Parallel()
+	configPath := filepath.Join(t.TempDir(), "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader("\n\n"), &out, &errOut, true)
+	application.ConfigPath = configPath
+	if code := application.Run(nil); code != 0 {
+		t.Fatalf("Run() code = %d, stderr = %q", code, errOut.String())
 	}
 }
 
@@ -171,7 +331,7 @@ func TestMenuDownloadPreservesSessionLanguage(t *testing.T) {
 
 	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
 	cfg := config.Defaults()
-	cfg.RestoreMode = config.RestoreReplace
+	cfg.Language = config.LanguageEnglish
 	cfg.WebDAV = config.WebDAVConfig{
 		BaseURL:    server.URL(),
 		Username:   "user",
@@ -181,7 +341,9 @@ func TestMenuDownloadPreservesSessionLanguage(t *testing.T) {
 	}
 	cfg.Storage.TempDir = filepath.Join(base, "work")
 	cfg.Archive.Password = "archive-secret"
-	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: source, RemoteDir: "/app"}}
+	cfg.Profiles = []config.Profile{{
+		Name: "app", SourceDirs: []string{source}, RestoreMode: config.RestoreReplace, RemoteDir: "/app",
+	}}
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +363,7 @@ func TestMenuDownloadPreservesSessionLanguage(t *testing.T) {
 		t.Fatalf("upload code = %d, stderr = %q", code, errOut)
 	}
 
-	code, output, errOutput := run(true, "2\n\n3\n\n\ny\n5\n")
+	code, output, errOutput := run(true, "\n3\n1\n\ny\n0\n")
 	if code != 0 {
 		t.Fatalf("menu code = %d, stderr = %q, output = %q", code, errOutput, output)
 	}
@@ -215,12 +377,12 @@ func TestMenuDownloadPreservesSessionLanguage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Language != config.LanguageChinese {
+	if reloaded.Language != config.LanguageEnglish {
 		t.Fatalf("download persisted session language %q", reloaded.Language)
 	}
 }
 
-func TestInteractiveDownloadChoosesAndPersistsMergeMode(t *testing.T) {
+func TestInteractiveAskModeDoesNotPersistSelection(t *testing.T) {
 	t.Parallel()
 	server := newAppDAV(t)
 	defer server.Close()
@@ -242,7 +404,7 @@ func TestInteractiveDownloadChoosesAndPersistsMergeMode(t *testing.T) {
 	}
 	cfg.Storage.TempDir = filepath.Join(base, "work")
 	cfg.Archive.Password = "archive-secret"
-	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: source, RemoteDir: "/app"}}
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{source}, RemoteDir: "/app"}}
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -262,18 +424,10 @@ func TestInteractiveDownloadChoosesAndPersistsMergeMode(t *testing.T) {
 		t.Fatalf("upload code = %d, stderr = %q", code, errOut)
 	}
 
-	configData, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	configData = bytes.ReplaceAll(configData, []byte("restore_mode: ask\n"), nil)
-	if err := os.WriteFile(configPath, configData, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	writeAppFile(t, filepath.Join(source, "current.txt"), []byte("changed"), 0o600)
 	writeAppFile(t, filepath.Join(source, "keep.txt"), []byte("keep"), 0o600)
 
-	code, output, errOutput := run(true, "2\ny\n\ny\n", "--download", "app")
+	code, output, errOutput := run(true, "2\n\ny\n", "--download", "app")
 	if code != 0 {
 		t.Fatalf("interactive download code = %d, stderr = %q", code, errOutput)
 	}
@@ -290,57 +444,37 @@ func TestInteractiveDownloadChoosesAndPersistsMergeMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.RestoreMode != config.RestoreMerge || !reloaded.RestoreModeConfigured() {
-		t.Fatalf("persisted restore mode = %q, configured = %v", reloaded.RestoreMode, reloaded.RestoreModeConfigured())
+	if reloaded.Profiles[0].RestoreMode != config.RestoreAsk {
+		t.Fatalf("interactive choice persisted restore mode %q", reloaded.Profiles[0].RestoreMode)
 	}
 }
 
-func TestMissingRestoreModeCanBeSavedAsAsk(t *testing.T) {
+func TestChooseRestoreModeUsesProfileModeAndMergeOverride(t *testing.T) {
 	t.Parallel()
-	base := t.TempDir()
-	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
-	cfg := config.Defaults()
-	if err := config.Save(configPath, cfg); err != nil {
-		t.Fatal(err)
+	application := New("test", strings.NewReader(""), io.Discard, io.Discard, false)
+	tests := []struct {
+		name    string
+		profile config.Profile
+		merge   bool
+		yes     bool
+		want    backup.RestoreMode
+	}{
+		{name: "replace", profile: config.Profile{RestoreMode: config.RestoreReplace}, want: backup.RestoreReplace},
+		{name: "merge", profile: config.Profile{RestoreMode: config.RestoreMerge}, want: backup.RestoreMerge},
+		{name: "ask yes", profile: config.Profile{RestoreMode: config.RestoreAsk}, yes: true, want: backup.RestoreReplace},
+		{name: "ask non-interactive", profile: config.Profile{RestoreMode: config.RestoreAsk}, want: backup.RestoreReplace},
+		{name: "merge flag", profile: config.Profile{RestoreMode: config.RestoreReplace}, merge: true, want: backup.RestoreMerge},
 	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = bytes.ReplaceAll(data, []byte("restore_mode: ask\n"), nil)
-	if err := os.WriteFile(configPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err = config.Load(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.RestoreModeConfigured() {
-		t.Fatal("test config unexpectedly contains restore_mode")
-	}
-	cfg.Language = config.LanguageEnglish
-
-	var out, errOut bytes.Buffer
-	input := strings.NewReader("1\nn\n")
-	application := New("test", input, &out, &errOut, true)
-	application.terminal = newTerminal(input, &out, &errOut, true)
-	application.ConfigPath = configPath
-	mode, err := application.chooseRestoreMode(&cfg, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mode != backup.RestoreReplace {
-		t.Fatalf("mode = %q", mode)
-	}
-	reloaded, err := config.Load(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reloaded.RestoreMode != config.RestoreAsk || !reloaded.RestoreModeConfigured() {
-		t.Fatalf("persisted mode = %q, configured = %v", reloaded.RestoreMode, reloaded.RestoreModeConfigured())
-	}
-	if reloaded.Language != config.LanguageChinese {
-		t.Fatalf("saving restore mode persisted session language %q", reloaded.Language)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mode, err := application.chooseRestoreMode(config.LanguageEnglish, test.profile, test.merge, test.yes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != test.want {
+				t.Fatalf("mode = %q, want %q", mode, test.want)
+			}
+		})
 	}
 }
 
@@ -351,9 +485,7 @@ func TestDownloadPreflightRejectsMergeSymlinkBeforeRemoteAccess(t *testing.T) {
 	mustAppMkdir(t, outside, 0o755)
 	target := filepath.Join(base, "source", "app")
 	mustAppMkdir(t, filepath.Dir(target), 0o755)
-	if err := os.Symlink(outside, target); err != nil {
-		t.Fatal(err)
-	}
+	mustAppMkdir(t, target, 0o755)
 	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
 	cfg := config.Defaults()
 	cfg.Language = config.LanguageEnglish
@@ -366,8 +498,14 @@ func TestDownloadPreflightRejectsMergeSymlinkBeforeRemoteAccess(t *testing.T) {
 	}
 	cfg.Storage.TempDir = filepath.Join(base, "work")
 	cfg.Archive.Password = "secret"
-	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: target, RemoteDir: "/app"}}
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{target}, RemoteDir: "/app"}}
 	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, target); err != nil {
 		t.Fatal(err)
 	}
 
@@ -394,7 +532,7 @@ func TestExplicitHelpUsesConfiguredLanguage(t *testing.T) {
 	cfg.WebDAV.BaseURL = "https://example.com/dav"
 	cfg.WebDAV.Username = "user"
 	cfg.Archive.Password = "secret"
-	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: source, RemoteDir: "/app"}}
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{source}, RemoteDir: "/app"}}
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -568,7 +706,7 @@ func TestNonInteractiveProfileSelectionRequiresArgument(t *testing.T) {
 	cfg.WebDAV.BaseURL = "https://example.com/dav"
 	cfg.WebDAV.Username = "user"
 	cfg.Archive.Password = "secret"
-	cfg.Profiles = []config.Profile{{Name: "app", SourceDir: source, RemoteDir: "/app"}}
+	cfg.Profiles = []config.Profile{{Name: "app", SourceDirs: []string{source}, RemoteDir: "/app"}}
 	if err := config.Save(configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -598,14 +736,15 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 		"",
 		filepath.Join(base, "work"),
 		"archive-pass",
-		"",
 		"1",
 		"app",
 		filepath.Join(base, "source"),
 		"",
 		"",
-		"4",
 		"",
+		"",
+		"",
+		"4",
 	}, "\n")
 	var out, errOut bytes.Buffer
 	application := New("test", strings.NewReader(input), &out, &errOut, true)
@@ -626,11 +765,14 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 	if cfg.Archive.Password != "archive-pass" {
 		t.Fatalf("archive password was not persisted")
 	}
-	if cfg.RestoreMode != config.RestoreAsk {
-		t.Fatalf("restore mode = %q, want ask", cfg.RestoreMode)
-	}
 	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "app" || cfg.Profiles[0].RemoteDir != "/app" {
 		t.Fatalf("profiles = %+v", cfg.Profiles)
+	}
+	if !reflect.DeepEqual(cfg.Profiles[0].SourceDirs, []string{filepath.Join(base, "source")}) {
+		t.Fatalf("source dirs = %#v", cfg.Profiles[0].SourceDirs)
+	}
+	if cfg.Profiles[0].RestoreMode != config.RestoreAsk {
+		t.Fatalf("profile restore mode = %q, want ask", cfg.Profiles[0].RestoreMode)
 	}
 	dirInfo, err := os.Stat(filepath.Dir(configPath))
 	if err != nil {
@@ -645,6 +787,58 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 	}
 	if fileInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("config file mode = %o", fileInfo.Mode().Perm())
+	}
+}
+
+func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		current     config.Profile
+		input       string
+		wantDirs    []string
+		wantRestore string
+	}{
+		{
+			name:        "new profile asks by default",
+			input:       "app\n/srv/app\n/etc/app\n\n\n\n1\n\n",
+			wantDirs:    []string{"/srv/app", "/etc/app"},
+			wantRestore: config.RestoreAsk,
+		},
+		{
+			name:        "new profile stores direct mode choice",
+			input:       "app\n/srv/app\n\n\n\n2\nn\n",
+			wantDirs:    []string{"/srv/app"},
+			wantRestore: config.RestoreMerge,
+		},
+		{
+			name: "editing keeps source list",
+			current: config.Profile{
+				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
+				RestoreMode: config.RestoreMerge, RemoteDir: "/app", Password: "secret",
+			},
+			input:       "\n\n\n\n\nn\n",
+			wantDirs:    []string{"/srv/app", "/etc/app"},
+			wantRestore: config.RestoreMerge,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var out, errOut bytes.Buffer
+			ui := newTerminal(strings.NewReader(test.input), &out, &errOut, true)
+			application := &App{terminal: ui}
+			profile, err := application.promptProfile(config.LanguageEnglish, test.current)
+			if err != nil {
+				t.Fatalf("promptProfile() error = %v\noutput = %q\nstderr = %q", err, out.String(), errOut.String())
+			}
+			if !reflect.DeepEqual(profile.SourceDirs, test.wantDirs) {
+				t.Fatalf("SourceDirs = %#v, want %#v", profile.SourceDirs, test.wantDirs)
+			}
+			if profile.RestoreMode != test.wantRestore {
+				t.Fatalf("RestoreMode = %q, want %q", profile.RestoreMode, test.wantRestore)
+			}
+		})
 	}
 }
 
@@ -832,6 +1026,19 @@ func readAppFileEqual(t *testing.T, name string, want []byte) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s = %q, want %q", name, got, want)
+	}
+}
+
+func removeTopLevelLanguage(t *testing.T, configPath string) {
+	t.Helper()
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Replace(data, []byte("language: zh-CN\n"), nil, 1)
+	data = bytes.Replace(data, []byte("language: en-US\n"), nil, 1)
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
