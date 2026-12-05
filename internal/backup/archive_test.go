@@ -23,6 +23,15 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func testArchiveOptions(sourceDirs []string, destination string) ArchiveOptions {
+	return ArchiveOptions{
+		SourceDirs:  sourceDirs,
+		Profile:     "app",
+		Password:    "secret",
+		Destination: destination,
+	}
+}
+
 func TestCreateEncryptedArchiveCombinesOrderedDirectoriesWithManifest(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -34,7 +43,7 @@ func TestCreateEncryptedArchiveCombinesOrderedDirectoriesWithManifest(t *testing
 	writeFile(t, filepath.Join(second, "two.txt"), []byte("two"), 0o600)
 
 	archivePath := filepath.Join(base, "archive.tar.gz.age")
-	if err := CreateEncryptedArchive([]string{first, second}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{first, second}, archivePath)); err != nil {
 		t.Fatalf("CreateEncryptedArchive() error = %v", err)
 	}
 	destination := filepath.Join(base, "extracted")
@@ -87,7 +96,7 @@ func TestCreateExtractRoundTripPreservesTreeMetadataAndSymlinks(t *testing.T) {
 	chmodTime(t, source, sourceTime)
 
 	archivePath := filepath.Join(base, "archive.tar.gz.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatalf("CreateEncryptedArchive() error = %v", err)
 	}
 	destination := filepath.Join(base, "extracted")
@@ -133,7 +142,7 @@ func TestCreateEncryptedArchiveRejectsReservedTransactionPaths(t *testing.T) {
 			mustMkdir(t, source, 0o755)
 			mustMkdir(t, filepath.Join(source, test.nested), 0o700)
 			archivePath := filepath.Join(base, "archive.age")
-			err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath)
+			err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath))
 			if err == nil || !strings.Contains(err.Error(), "reserved transaction") {
 				t.Fatalf("CreateEncryptedArchive() error = %v, want reserved transaction path error", err)
 			}
@@ -156,7 +165,7 @@ func TestCreateEncryptedArchiveRejectsSymlinkAliasOverlap(t *testing.T) {
 	}
 	alias := filepath.Join(aliasRoot, "app")
 	archivePath := filepath.Join(base, "archive.age")
-	err := CreateEncryptedArchive([]string{source, alias}, "app", "secret", archivePath)
+	err := CreateEncryptedArchive(testArchiveOptions([]string{source, alias}, archivePath))
 	if err == nil || !strings.Contains(err.Error(), "symlink aliases") {
 		t.Fatalf("CreateEncryptedArchive() error = %v, want symlink overlap error", err)
 	}
@@ -169,7 +178,7 @@ func TestRestoreFullyReplacesExistingTarget(t *testing.T) {
 	mustMkdir(t, source, 0o750)
 	writeFile(t, filepath.Join(source, "current.txt"), []byte("current"), 0o640)
 	archivePath := filepath.Join(base, "archive.tar.gz.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -195,7 +204,7 @@ func TestRestoreFullyReplacesMultipleTargets(t *testing.T) {
 	writeFile(t, filepath.Join(firstSource, "first.txt"), []byte("first"), 0o640)
 	writeFile(t, filepath.Join(secondSource, "second.txt"), []byte("second"), 0o600)
 	archivePath := filepath.Join(base, "archive.tar.gz.age")
-	if err := CreateEncryptedArchive([]string{firstSource, secondSource}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{firstSource, secondSource}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -224,7 +233,7 @@ func TestRestoreRejectsProfileDirectoryMismatchBeforeChangingTargets(t *testing.
 	mustMkdir(t, source, 0o755)
 	writeFile(t, filepath.Join(source, "archived.txt"), []byte("archived"), 0o600)
 	archivePath := filepath.Join(base, "archive.tar.gz.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,7 +257,7 @@ func TestRestoreCreatesMissingTarget(t *testing.T) {
 	mustMkdir(t, source, 0o755)
 	writeFile(t, filepath.Join(source, "file"), []byte("data"), 0o644)
 	archivePath := filepath.Join(base, "archive.tar.gz.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	target := source
@@ -268,7 +277,7 @@ func TestRestoreWrongPasswordAndCorruptArchiveLeaveTargetUntouched(t *testing.T)
 	mustMkdir(t, source, 0o755)
 	writeFile(t, filepath.Join(source, "file"), []byte("data"), 0o644)
 	archivePath := filepath.Join(base, "archive.tar.gz.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	target := source
@@ -311,24 +320,6 @@ func TestExtractRejectsUnsafeArchives(t *testing.T) {
 				{Name: "other/file", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1},
 			},
 			body: []byte("x"),
-		},
-		"absolute symlink": {
-			headers: []tar.Header{
-				{Name: "app/", Typeflag: tar.TypeDir, Mode: 0o755},
-				{Name: "app/link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
-			},
-		},
-		"escaping symlink": {
-			headers: []tar.Header{
-				{Name: "app/", Typeflag: tar.TypeDir, Mode: 0o755},
-				{Name: "app/link", Typeflag: tar.TypeSymlink, Linkname: "../../outside"},
-			},
-		},
-		"unsupported type": {
-			headers: []tar.Header{
-				{Name: "app/", Typeflag: tar.TypeDir, Mode: 0o755},
-				{Name: "app/pipe", Typeflag: tar.TypeFifo},
-			},
 		},
 		"path below symlink": {
 			headers: []tar.Header{
@@ -388,6 +379,26 @@ func TestArchiveNameUTCAndParsing(t *testing.T) {
 
 func writeTestArchive(t *testing.T, path, password string, headers []tar.Header, body []byte) {
 	t.Helper()
+	writeCustomTestArchive(t, path, password, func(output io.Writer) error {
+		tarWriter := tar.NewWriter(output)
+		bodyReader := bytes.NewReader(body)
+		for _, header := range headers {
+			copy := header
+			if err := tarWriter.WriteHeader(&copy); err != nil {
+				return err
+			}
+			if copy.Size > 0 {
+				if _, err := io.CopyN(tarWriter, bodyReader, copy.Size); err != nil {
+					return err
+				}
+			}
+		}
+		return tarWriter.Close()
+	})
+}
+
+func writeCustomTestArchive(t *testing.T, path, password string, write func(io.Writer) error) {
+	t.Helper()
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
@@ -402,20 +413,7 @@ func writeTestArchive(t *testing.T, path, password string, headers []tar.Header,
 		t.Fatal(err)
 	}
 	gzipWriter := gzip.NewWriter(ageWriter)
-	tarWriter := tar.NewWriter(gzipWriter)
-	bodyReader := bytes.NewReader(body)
-	for _, header := range headers {
-		copy := header
-		if err := tarWriter.WriteHeader(&copy); err != nil {
-			t.Fatal(err)
-		}
-		if copy.Size > 0 {
-			if _, err := io.CopyN(tarWriter, bodyReader, copy.Size); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if err := tarWriter.Close(); err != nil {
+	if err := write(gzipWriter); err != nil {
 		t.Fatal(err)
 	}
 	if err := gzipWriter.Close(); err != nil {

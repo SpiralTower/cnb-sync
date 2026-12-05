@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/SpiralTower/cnb-sync/internal/backup"
 	"github.com/SpiralTower/cnb-sync/internal/config"
+	"golang.org/x/sys/unix"
 )
 
 func TestExplicitCommandsEndToEnd(t *testing.T) {
@@ -124,6 +126,117 @@ func TestExplicitCommandsEndToEnd(t *testing.T) {
 	code, _, errOutput = run("--upload", "app", "--yes")
 	if code == 0 || !strings.Contains(errOutput, "does not overwrite") {
 		t.Fatalf("conflict code = %d, stderr = %q", code, errOutput)
+	}
+}
+
+func TestUploadDownloadPreservesMetadataAndWarnsForSocket(t *testing.T) {
+	t.Parallel()
+	server := newAppDAV(t)
+	defer server.Close()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o750)
+	filePath := filepath.Join(source, "metadata.txt")
+	writeAppFile(t, filePath, []byte("metadata"), 0o640)
+	const xattrName = "user.cnb-sync"
+	const xattrValue = "preserved\x00value"
+	if err := unix.Setxattr(filePath, xattrName, []byte(xattrValue), 0); err != nil {
+		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("filesystem does not support user xattrs")
+		}
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside.txt")
+	writeAppFile(t, outside, []byte("outside"), 0o600)
+	if err := os.Symlink(outside, filepath.Join(source, "absolute-link")); err != nil {
+		t.Fatal(err)
+	}
+	socketPath := filepath.Join(source, "control.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    server.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-secret"
+	cfg.Profiles = []config.Profile{{
+		Name:       "app",
+		SourceDirs: []string{source},
+		RemoteDir:  "/app",
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		application := New("test", strings.NewReader(""), &out, &errOut, false)
+		application.ConfigPath = configPath
+		application.Now = func() time.Time {
+			return time.Date(2026, 12, 5, 9, 10, 11, 0, time.UTC)
+		}
+		code := application.Run(args)
+		return code, out.String(), errOut.String()
+	}
+
+	code, output, errOutput := run("--upload", "app", "--yes")
+	if code != 0 {
+		t.Fatalf("upload code = %d, stderr = %q", code, errOutput)
+	}
+	if !strings.Contains(output, "Upload complete") {
+		t.Fatalf("upload output = %q", output)
+	}
+	if !strings.Contains(errOutput, "Warning: ignoring Unix socket") ||
+		!strings.Contains(errOutput, "警告：忽略 Unix 套接字") ||
+		!strings.Contains(errOutput, socketPath) {
+		t.Fatalf("socket warning = %q", errOutput)
+	}
+
+	if err := os.RemoveAll(source); err != nil {
+		t.Fatal(err)
+	}
+	code, output, errOutput = run("--download", "app", "--yes")
+	if code != 0 {
+		t.Fatalf("download code = %d, stderr = %q", code, errOutput)
+	}
+	if !strings.Contains(output, "Restore complete") {
+		t.Fatalf("download output = %q", output)
+	}
+	readAppFileEqual(t, filePath, []byte("metadata"))
+	size, err := unix.Getxattr(filePath, xattrName, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xattr := make([]byte, size)
+	size, err = unix.Getxattr(filePath, xattrName, xattr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(xattr[:size]) != xattrValue {
+		t.Fatalf("xattr = %q, want %q", xattr[:size], xattrValue)
+	}
+	link, err := os.Readlink(filepath.Join(source, "absolute-link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link != outside {
+		t.Fatalf("absolute symlink target = %q, want %q", link, outside)
+	}
+	readAppFileEqual(t, outside, []byte("outside"))
+	if _, err := os.Lstat(socketPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("socket was restored: %v", err)
 	}
 }
 

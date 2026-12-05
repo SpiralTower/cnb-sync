@@ -100,21 +100,27 @@ func appendStageEvents(stagePath, relative string, action RestoreAction, plan *m
 	})
 }
 
-func mergeDirectoryMetadata(stage, targetDir string, merged []directoryMetadata) ([]directoryMetadata, error) {
-	root, err := snapshotDirectory(stage, ".")
-	if err != nil {
-		return nil, err
+func mergeDirectoryMetadata(stageDirs []directoryMetadata, targetDir string, merged []directoryMetadata) ([]directoryMetadata, error) {
+	byName := make(map[string]fileMetadata, len(stageDirs))
+	for _, item := range stageDirs {
+		byName[item.name] = item.metadata
 	}
-	root.path = targetDir
+	rootMetadata, ok := byName["."]
+	if !ok {
+		return nil, errors.New("archive stage has no root directory metadata")
+	}
 	result := make([]directoryMetadata, 0, len(merged)+1)
-	result = append(result, root)
+	result = append(result, directoryMetadata{name: ".", path: targetDir, metadata: rootMetadata})
 	for _, item := range merged {
-		snapshot, err := snapshotDirectory(filepath.Join(stage, filepath.FromSlash(item.name)), item.name)
-		if err != nil {
-			return nil, err
+		metadata, ok := byName[item.name]
+		if !ok {
+			return nil, fmt.Errorf("archive stage has no metadata for directory %s", item.name)
 		}
-		snapshot.path = filepath.Join(targetDir, filepath.FromSlash(item.name))
-		result = append(result, snapshot)
+		result = append(result, directoryMetadata{
+			name:     item.name,
+			path:     filepath.Join(targetDir, filepath.FromSlash(item.name)),
+			metadata: metadata,
+		})
 	}
 	return result, nil
 }
@@ -198,16 +204,6 @@ func rejectSymlinkAncestors(targetDir, relative string) error {
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("merge path %s traverses non-directory %s", relative, current)
-		}
-	}
-	return nil
-}
-
-func applyMergeDirectoryMetadata(metadata []directoryMetadata) error {
-	for index := len(metadata) - 1; index >= 0; index-- {
-		item := metadata[index]
-		if err := applyDirectoryMetadata(item.path, item); err != nil {
-			return err
 		}
 	}
 	return nil

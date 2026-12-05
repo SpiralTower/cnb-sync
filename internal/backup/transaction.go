@@ -7,7 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const transactionPrefix = ".cnb-sync-txn-"
@@ -20,10 +21,9 @@ type contentTransaction struct {
 }
 
 type directoryMetadata struct {
-	name    string
-	path    string
-	mode    os.FileMode
-	modTime time.Time
+	name     string
+	path     string
+	metadata fileMetadata
 }
 
 func restoreTopLevelEntries(directory, transactionDir string) ([]string, error) {
@@ -44,31 +44,22 @@ func restoreTopLevelEntries(directory, transactionDir string) ([]string, error) 
 }
 
 func snapshotDirectory(path, name string) (directoryMetadata, error) {
-	info, err := os.Lstat(path)
+	metadata, err := readFileMetadata(path)
 	if err != nil {
 		return directoryMetadata{}, fmt.Errorf("inspect directory metadata for %s: %w", path, err)
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if metadata.rawMode&unix.S_IFMT != unix.S_IFDIR {
 		return directoryMetadata{}, fmt.Errorf("%s is not a directory", path)
 	}
 	return directoryMetadata{
-		name:    name,
-		path:    path,
-		mode:    info.Mode(),
-		modTime: info.ModTime(),
+		name:     name,
+		path:     path,
+		metadata: metadata,
 	}, nil
 }
 
 func applyDirectoryMetadata(path string, metadata directoryMetadata) error {
-	if err := os.Chmod(path, metadata.mode); err != nil {
-		return fmt.Errorf("restore directory permissions for %s: %w", path, err)
-	}
-	if !metadata.modTime.IsZero() {
-		if err := os.Chtimes(path, metadata.modTime, metadata.modTime); err != nil {
-			return fmt.Errorf("restore directory timestamps for %s: %w", path, err)
-		}
-	}
-	return nil
+	return applyFileMetadata(path, metadata.metadata, false)
 }
 
 func restoreDirectoryMetadata(metadata []directoryMetadata) error {

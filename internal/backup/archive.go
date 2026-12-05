@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 )
 
@@ -35,6 +36,16 @@ type archiveManifest struct {
 	SourceDirs []string `yaml:"source_dirs"`
 }
 
+// ArchiveOptions configures archive creation. OnWarning receives paths for
+// non-fatal skipped entries, currently Unix sockets.
+type ArchiveOptions struct {
+	SourceDirs  []string
+	Profile     string
+	Password    string
+	Destination string
+	OnWarning   func(path string)
+}
+
 func ArchiveName(profile string, at time.Time) string {
 	return fmt.Sprintf("%s_%s.tar.gz.age", profile, at.UTC().Format(archiveTimeLayout))
 }
@@ -53,17 +64,17 @@ func ParseArchiveName(profile, name string) (time.Time, bool) {
 
 // CreateEncryptedArchive writes a gzip-compressed tar archive directly through
 // age encryption. No plaintext archive is written to disk.
-func CreateEncryptedArchive(sourceDirs []string, profile, password, destination string) error {
-	if len(sourceDirs) == 0 || profile == "" || password == "" || destination == "" {
+func CreateEncryptedArchive(options ArchiveOptions) error {
+	if len(options.SourceDirs) == 0 || options.Profile == "" || options.Password == "" || options.Destination == "" {
 		return errors.New("source directories, profile, password, and destination are required")
 	}
-	sourceDirs, err := validateArchiveSourceDirs(sourceDirs)
+	sourceDirs, err := validateArchiveSourceDirs(options.SourceDirs)
 	if err != nil {
 		return err
 	}
 	manifest := archiveManifest{
 		Version:    archiveManifestVersion,
-		Profile:    profile,
+		Profile:    options.Profile,
 		SourceDirs: append([]string(nil), sourceDirs...),
 	}
 	manifestData, err := yaml.Marshal(manifest)
@@ -71,10 +82,10 @@ func CreateEncryptedArchive(sourceDirs []string, profile, password, destination 
 		return fmt.Errorf("encode archive manifest: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(options.Destination), 0o700); err != nil {
 		return fmt.Errorf("create archive directory: %w", err)
 	}
-	temp, err := os.CreateTemp(filepath.Dir(destination), "."+filepath.Base(destination)+".tmp-*")
+	temp, err := os.CreateTemp(filepath.Dir(options.Destination), "."+filepath.Base(options.Destination)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create archive: %w", err)
 	}
@@ -87,7 +98,7 @@ func CreateEncryptedArchive(sourceDirs []string, profile, password, destination 
 		}
 	}()
 
-	recipient, err := age.NewScryptRecipient(password)
+	recipient, err := age.NewScryptRecipient(options.Password)
 	if err != nil {
 		return fmt.Errorf("create encryption recipient: %w", err)
 	}
@@ -97,9 +108,9 @@ func CreateEncryptedArchive(sourceDirs []string, profile, password, destination 
 		return fmt.Errorf("start age encryption: %w", err)
 	}
 	gzipWriter := gzip.NewWriter(ageWriter)
-	tarWriter := tar.NewWriter(gzipWriter)
+	tarWriter := newStreamTarWriter(gzipWriter)
 
-	if err := writeArchiveContents(tarWriter, sourceDirs, manifestData); err != nil {
+	if err := writeArchiveContents(tarWriter, sourceDirs, manifestData, options.OnWarning); err != nil {
 		_ = tarWriter.Close()
 		_ = gzipWriter.Close()
 		_ = ageWriter.Close()
@@ -126,31 +137,42 @@ func CreateEncryptedArchive(sourceDirs []string, profile, password, destination 
 	if err := os.Chmod(tempName, 0o600); err != nil {
 		return fmt.Errorf("secure archive permissions: %w", err)
 	}
-	if err := os.Rename(tempName, destination); err != nil {
+	if err := os.Rename(tempName, options.Destination); err != nil {
 		return fmt.Errorf("publish archive: %w", err)
 	}
 	success = true
 	return nil
 }
 
-func writeArchiveContents(writer *tar.Writer, sourceDirs []string, manifestData []byte) error {
+func writeArchiveContents(writer *streamTarWriter, sourceDirs []string, manifestData []byte, onWarning func(string)) error {
+	now := time.Now()
+	uid := os.Geteuid()
+	gid := os.Getegid()
 	rootHeader := &tar.Header{
-		Name:     "archive/",
-		Typeflag: tar.TypeDir,
-		Mode:     0o700,
-		ModTime:  time.Now(),
-		Format:   tar.FormatPAX,
+		Name:       "archive/",
+		Typeflag:   tar.TypeDir,
+		Mode:       0o700,
+		Uid:        uid,
+		Gid:        gid,
+		ModTime:    now,
+		AccessTime: now,
+		ChangeTime: now,
+		Format:     tar.FormatPAX,
 	}
 	if err := writer.WriteHeader(rootHeader); err != nil {
 		return fmt.Errorf("write archive root header: %w", err)
 	}
 	manifestHeader := &tar.Header{
-		Name:     "archive/" + archiveManifestName,
-		Typeflag: tar.TypeReg,
-		Mode:     0o600,
-		Size:     int64(len(manifestData)),
-		ModTime:  time.Now(),
-		Format:   tar.FormatPAX,
+		Name:       "archive/" + archiveManifestName,
+		Typeflag:   tar.TypeReg,
+		Mode:       0o600,
+		Uid:        uid,
+		Gid:        gid,
+		Size:       int64(len(manifestData)),
+		ModTime:    now,
+		AccessTime: now,
+		ChangeTime: now,
+		Format:     tar.FormatPAX,
 	}
 	if err := writer.WriteHeader(manifestHeader); err != nil {
 		return fmt.Errorf("write archive manifest header: %w", err)
@@ -159,32 +181,65 @@ func writeArchiveContents(writer *tar.Writer, sourceDirs []string, manifestData 
 		return fmt.Errorf("write archive manifest: %w", err)
 	}
 	sourcesHeader := &tar.Header{
-		Name:     "archive/sources/",
-		Typeflag: tar.TypeDir,
-		Mode:     0o700,
-		ModTime:  time.Now(),
-		Format:   tar.FormatPAX,
+		Name:       "archive/sources/",
+		Typeflag:   tar.TypeDir,
+		Mode:       0o700,
+		Uid:        uid,
+		Gid:        gid,
+		ModTime:    now,
+		AccessTime: now,
+		ChangeTime: now,
+		Format:     tar.FormatPAX,
 	}
 	if err := writer.WriteHeader(sourcesHeader); err != nil {
 		return fmt.Errorf("write sources directory header: %w", err)
 	}
+	state := archiveWriter{
+		writer:    writer,
+		hardlinks: make(map[fileIdentity]archivedHardlink),
+		onWarning: onWarning,
+	}
 	for index, sourceDir := range sourceDirs {
 		archivePath := path.Join("archive", "sources", fmt.Sprintf("%04d", index))
-		if err := writeTarTree(writer, sourceDir, archivePath); err != nil {
+		if err := state.writeTree(sourceDir, archivePath); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeTarTree(writer *tar.Writer, sourceDir, rootName string) error {
+type fileIdentity struct {
+	dev uint64
+	ino uint64
+}
+
+type archivedHardlink struct {
+	archivePath string
+	stat        unix.Stat_t
+	metadata    fileMetadata
+}
+
+type archiveWriter struct {
+	writer    *streamTarWriter
+	hardlinks map[fileIdentity]archivedHardlink
+	onWarning func(string)
+	users     map[uint32]string
+	groups    map[uint32]string
+}
+
+func (state *archiveWriter) writeTree(sourceDir, rootName string) error {
 	sourceDir = filepath.Clean(sourceDir)
 
-	rootInfo, err := os.Lstat(sourceDir)
+	var rootStat unix.Stat_t
+	err := unix.Lstat(sourceDir, &rootStat)
 	if err != nil {
 		return fmt.Errorf("inspect source root: %w", err)
 	}
-	if err := writeHeader(writer, rootInfo, rootName+"/", ""); err != nil {
+	rootMetadata, err := readFileMetadata(sourceDir)
+	if err != nil {
+		return err
+	}
+	if err := state.writeMetadataEntry(sourceDir, rootName+"/", &rootStat, rootMetadata, tar.TypeDir, ""); err != nil {
 		return err
 	}
 
@@ -204,48 +259,215 @@ func writeTarTree(writer *tar.Writer, sourceDir, rootName string) error {
 		if containsTransactionPath(filepath.ToSlash(relative)) {
 			return fmt.Errorf("source contains reserved transaction path %s", archivePath)
 		}
-		info, err := os.Lstat(filePath)
+		var stat unix.Stat_t
+		err = unix.Lstat(filePath, &stat)
 		if err != nil {
 			return fmt.Errorf("inspect source %s: %w", filePath, err)
 		}
 
-		switch {
-		case info.IsDir():
-			return writeHeader(writer, info, archivePath+"/", "")
-		case info.Mode().IsRegular():
-			if err := writeHeader(writer, info, archivePath, ""); err != nil {
-				return err
-			}
-			file, err := os.Open(filePath)
-			if err != nil {
-				return fmt.Errorf("open source file %s: %w", filePath, err)
-			}
-			_, copyErr := io.CopyN(writer, file, info.Size())
-			closeErr := file.Close()
-			if copyErr != nil {
-				return fmt.Errorf("archive source file %s: %w", filePath, copyErr)
-			}
-			if closeErr != nil {
-				return fmt.Errorf("close source file %s: %w", filePath, closeErr)
-			}
-			return nil
-		case info.Mode()&os.ModeSymlink != 0:
-			target, err := os.Readlink(filePath)
-			if err != nil {
-				return fmt.Errorf("read source symlink %s: %w", filePath, err)
-			}
-			if err := validateSymlink(relative, target); err != nil {
-				return fmt.Errorf("unsafe symlink %s: %w", filePath, err)
-			}
-			return writeHeader(writer, info, archivePath, target)
-		default:
-			return fmt.Errorf("unsupported source file type at %s", filePath)
-		}
+		return state.writePath(filePath, archivePath, &stat)
 	})
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+func (state *archiveWriter) writePath(filePath, archivePath string, stat *unix.Stat_t) error {
+	if stat.Mode&unix.S_IFMT == unix.S_IFSOCK {
+		if state.onWarning != nil {
+			state.onWarning(filePath)
+		}
+		return nil
+	}
+	identity := fileIdentity{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
+	hardlinkCandidate := stat.Nlink > 1 && stat.Mode&unix.S_IFMT != unix.S_IFDIR
+	if hardlinkCandidate {
+		if target, ok := state.hardlinks[identity]; ok {
+			return state.writeMetadataEntry(filePath, archivePath, &target.stat, target.metadata, tar.TypeLink, target.archivePath)
+		}
+	}
+	metadata, err := readFileMetadata(filePath)
+	if err != nil {
+		return err
+	}
+
+	switch stat.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		err = state.writeMetadataEntry(filePath, archivePath+"/", stat, metadata, tar.TypeDir, "")
+	case unix.S_IFREG:
+		err = state.writeRegularFile(filePath, archivePath, stat, metadata)
+	case unix.S_IFLNK:
+		var target string
+		target, err = os.Readlink(filePath)
+		if err == nil {
+			if target == "" || strings.ContainsRune(target, '\x00') {
+				err = errors.New("symbolic link target is empty or contains NUL")
+			} else {
+				err = state.writeMetadataEntry(filePath, archivePath, stat, metadata, tar.TypeSymlink, target)
+			}
+		}
+	case unix.S_IFIFO:
+		err = state.writeMetadataEntry(filePath, archivePath, stat, metadata, tar.TypeFifo, "")
+	case unix.S_IFCHR:
+		err = state.writeMetadataEntry(filePath, archivePath, stat, metadata, tar.TypeChar, "")
+	case unix.S_IFBLK:
+		err = state.writeMetadataEntry(filePath, archivePath, stat, metadata, tar.TypeBlock, "")
+	default:
+		err = fmt.Errorf("unsupported source file type at %s", filePath)
+	}
+	if err != nil {
+		return fmt.Errorf("archive source path %s: %w", filePath, err)
+	}
+	if hardlinkCandidate {
+		state.hardlinks[identity] = archivedHardlink{
+			archivePath: archivePath,
+			stat:        *stat,
+			metadata:    metadata,
+		}
+	}
+	return nil
+}
+
+func (state *archiveWriter) writeRegularFile(filePath, archivePath string, stat *unix.Stat_t, metadata fileMetadata) error {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return fmt.Errorf("open source file: %w", err)
+	}
+	defer file.Close()
+
+	var opened unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &opened); err != nil {
+		return fmt.Errorf("inspect opened source file: %w", err)
+	}
+	if opened.Dev != stat.Dev || opened.Ino != stat.Ino || opened.Size != stat.Size {
+		return errors.New("source file changed while it was being archived")
+	}
+	extents, sparse, err := fileDataExtents(file, stat.Size)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind source file: %w", err)
+	}
+	if !sparse {
+		if err := state.writeMetadataEntry(filePath, archivePath, stat, metadata, tar.TypeReg, ""); err != nil {
+			return err
+		}
+		if _, err := io.CopyN(state.writer, file, stat.Size); err != nil {
+			return fmt.Errorf("copy source data: %w", err)
+		}
+		return nil
+	}
+
+	records := xattrsToPAX(metadata.xattrs)
+	if records == nil {
+		records = make(map[string]string)
+	}
+	records["GNU.sparse.major"] = "1"
+	records["GNU.sparse.minor"] = "0"
+	records["GNU.sparse.name"] = archivePath
+	records["GNU.sparse.realsize"] = fmt.Sprint(stat.Size)
+	records["path"] = archivePath
+	records["uid"] = fmt.Sprint(stat.Uid)
+	records["gid"] = fmt.Sprint(stat.Gid)
+	records["mtime"] = paxTime(metadata.mtime)
+	records["atime"] = paxTime(metadata.atime)
+	if !metadata.ctime.IsZero() {
+		records["ctime"] = paxTime(metadata.ctime)
+	}
+	uname := state.userName(stat.Uid)
+	gname := state.groupName(stat.Gid)
+	if uname != "" {
+		records["uname"] = uname
+	}
+	if gname != "" {
+		records["gname"] = gname
+	}
+	header, err := archiveHeader(filePath, sparseHeaderName(archivePath), stat, tar.TypeReg, "", uname, gname, records)
+	if err != nil {
+		return err
+	}
+	header.Size = sparsePhysicalSize(extents)
+	if err := state.writer.writeSparseEntry(header, records, extents, file); err != nil {
+		return fmt.Errorf("copy sparse source data: %w", err)
+	}
+	return nil
+}
+
+func (state *archiveWriter) writeMetadataEntry(filePath, archivePath string, stat *unix.Stat_t, metadata fileMetadata, typeflag byte, link string) error {
+	header, err := archiveHeader(
+		filePath,
+		archivePath,
+		stat,
+		typeflag,
+		link,
+		state.userName(stat.Uid),
+		state.groupName(stat.Gid),
+		xattrsToPAX(metadata.xattrs),
+	)
+	if err != nil {
+		return err
+	}
+	if err := state.writer.WriteHeader(header); err != nil {
+		return fmt.Errorf("write tar header for %s: %w", archivePath, err)
+	}
+	return nil
+}
+
+func archiveHeader(filePath, archivePath string, stat *unix.Stat_t, typeflag byte, link, uname, gname string, records map[string]string) (*tar.Header, error) {
+	header := &tar.Header{
+		Name:       archivePath,
+		Linkname:   link,
+		Typeflag:   typeflag,
+		Mode:       int64(stat.Mode & 0o7777),
+		Uid:        int(stat.Uid),
+		Gid:        int(stat.Gid),
+		Uname:      uname,
+		Gname:      gname,
+		ModTime:    timespecTime(stat.Mtim),
+		AccessTime: timespecTime(stat.Atim),
+		ChangeTime: timespecTime(stat.Ctim),
+		PAXRecords: records,
+		Format:     tar.FormatPAX,
+	}
+	switch typeflag {
+	case tar.TypeReg:
+		header.Size = stat.Size
+	case tar.TypeChar, tar.TypeBlock:
+		header.Devmajor = int64(unix.Major(uint64(stat.Rdev)))
+		header.Devminor = int64(unix.Minor(uint64(stat.Rdev)))
+	case tar.TypeLink:
+		header.Size = 0
+	}
+	if typeflag == tar.TypeDir && !strings.HasSuffix(header.Name, "/") {
+		return nil, fmt.Errorf("directory archive path %s must end in a slash", filePath)
+	}
+	return header, nil
+}
+
+func (state *archiveWriter) userName(uid uint32) string {
+	if name, ok := state.users[uid]; ok {
+		return name
+	}
+	if state.users == nil {
+		state.users = make(map[uint32]string)
+	}
+	name := userName(uid)
+	state.users[uid] = name
+	return name
+}
+
+func (state *archiveWriter) groupName(gid uint32) string {
+	if name, ok := state.groups[gid]; ok {
+		return name
+	}
+	if state.groups == nil {
+		state.groups = make(map[uint32]string)
+	}
+	name := groupName(gid)
+	state.groups[gid] = name
+	return name
 }
 
 func validateArchiveSourceDirs(sourceDirs []string) ([]string, error) {
@@ -295,50 +517,4 @@ func archivePathWithin(parent, child string) bool {
 		return false
 	}
 	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
-}
-
-func writeHeader(writer *tar.Writer, info fs.FileInfo, name, link string) error {
-	header, err := tar.FileInfoHeader(info, link)
-	if err != nil {
-		return fmt.Errorf("create tar header for %s: %w", name, err)
-	}
-	header.Name = name
-	header.Mode = archiveMode(info.Mode())
-	header.Format = tar.FormatPAX
-	header.Uid = 0
-	header.Gid = 0
-	header.Uname = ""
-	header.Gname = ""
-	if err := writer.WriteHeader(header); err != nil {
-		return fmt.Errorf("write tar header for %s: %w", name, err)
-	}
-	return nil
-}
-
-func archiveMode(mode os.FileMode) int64 {
-	value := int64(mode.Perm())
-	if mode&os.ModeSetuid != 0 {
-		value |= 0o4000
-	}
-	if mode&os.ModeSetgid != 0 {
-		value |= 0o2000
-	}
-	if mode&os.ModeSticky != 0 {
-		value |= 0o1000
-	}
-	return value
-}
-
-func validateSymlink(relative, target string) error {
-	if target == "" {
-		return errors.New("empty link target")
-	}
-	if path.IsAbs(target) {
-		return errors.New("absolute link target")
-	}
-	resolved := path.Clean(path.Join(path.Dir(filepath.ToSlash(relative)), target))
-	if resolved == ".." || strings.HasPrefix(resolved, "../") {
-		return errors.New("link target escapes source directory")
-	}
-	return nil
 }

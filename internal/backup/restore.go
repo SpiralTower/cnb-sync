@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"filippo.io/age"
 	"golang.org/x/sys/unix"
@@ -21,9 +20,8 @@ import (
 )
 
 type directoryEntryMetadata struct {
-	name    string
-	mode    os.FileMode
-	modTime time.Time
+	name     string
+	metadata fileMetadata
 }
 
 type RestoreMode string
@@ -72,6 +70,7 @@ type preparedTargetRestore struct {
 	originalRoot directoryMetadata
 	replacement  directoryMetadata
 	originalDirs []directoryMetadata
+	stageDirs    []directoryMetadata
 	plan         mergePlan
 	appliedMerge []appliedMergeOperation
 	movedOld     []string
@@ -131,9 +130,10 @@ func Restore(encryptedPath string, targetDirs []string, password string, options
 	if ops == nil {
 		ops = osDirectoryOps{}
 	}
+	hardlinks := &restoreHardlinkState{links: make(map[fileIdentity]string)}
 	prepared := make([]*preparedTargetRestore, len(targetDirs))
 	for i, target := range targetDirs {
-		item, err := prepareTargetRestore(target, bundle.sourceTrees[i], options.Mode, inspections[i], ops)
+		item, err := prepareTargetRestore(target, bundle.sourceTrees[i], options.Mode, inspections[i], ops, hardlinks)
 		if err != nil {
 			prepareErr := fmt.Errorf("prepare restore target %s: %w", target, err)
 			var cleanupErrors []error
@@ -153,6 +153,24 @@ func Restore(encryptedPath string, targetDirs []string, password string, options
 	}
 
 	for i, item := range prepared {
+		if err := item.applyStageMetadata(); err != nil {
+			mainErr := fmt.Errorf("restore target %s: %w", item.target, err)
+			rollbackErrors := make([]error, 0)
+			for rollbackIndex := i - 1; rollbackIndex >= 0; rollbackIndex-- {
+				if rollbackErr := prepared[rollbackIndex].rollback(); rollbackErr != nil {
+					rollbackErrors = append(rollbackErrors, rollbackErr)
+				}
+			}
+			for cleanupIndex := i; cleanupIndex < len(prepared); cleanupIndex++ {
+				if cleanupErr := prepared[cleanupIndex].discard(); cleanupErr != nil {
+					rollbackErrors = append(rollbackErrors, cleanupErr)
+				}
+			}
+			if len(rollbackErrors) > 0 {
+				return errors.Join(append([]error{mainErr}, rollbackErrors...)...)
+			}
+			return mainErr
+		}
 		if err := item.apply(); err != nil {
 			mainErr := fmt.Errorf("restore target %s: %w", item.target, err)
 			rollbackErrors := make([]error, 0)
@@ -345,7 +363,7 @@ func validateExtractedArchive(root string, manifest archiveManifest) ([]string, 
 	return result, nil
 }
 
-func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspection RestoreTargetInspection, ops directoryOps) (prepared *preparedTargetRestore, retErr error) {
+func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspection RestoreTargetInspection, ops directoryOps, hardlinks *restoreHardlinkState) (prepared *preparedTargetRestore, retErr error) {
 	item := &preparedTargetRestore{
 		target:     target,
 		mode:       mode,
@@ -393,9 +411,14 @@ func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspectio
 	if err := os.Mkdir(item.backup, 0o700); err != nil {
 		return nil, fmt.Errorf("create restore backup: %w", err)
 	}
-	if err := copyTree(sourceTree, item.stage); err != nil {
+	stageDirs, err := copyTree(sourceTree, item.stage, hardlinks)
+	if err != nil {
 		return nil, fmt.Errorf("prepare restore data: %w", err)
 	}
+	if len(stageDirs) == 0 || stageDirs[0].name != "." {
+		return nil, errors.New("restore stage has no root directory metadata")
+	}
+	item.stageDirs = stageDirs
 	if mode == RestoreReplace && !inspection.IsMountPoint {
 		cleanup = false
 		return item, nil
@@ -426,7 +449,7 @@ func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspectio
 		if len(item.originalDirs) == 0 || item.originalDirs[0].name != "." {
 			item.originalDirs = append([]directoryMetadata{item.originalRoot}, item.originalDirs...)
 		}
-		item.plan.mergedDirectories, err = mergeDirectoryMetadata(item.stage, target, item.plan.mergedDirectories)
+		item.plan.mergedDirectories, err = mergeDirectoryMetadata(item.stageDirs, target, item.plan.mergedDirectories)
 		if err != nil {
 			return nil, err
 		}
@@ -438,10 +461,9 @@ func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspectio
 		cleanup = false
 		return item, nil
 	}
-	item.replacement, err = snapshotDirectory(item.stage, ".")
-	if err != nil {
-		return nil, err
-	}
+	item.replacement = stageDirs[0]
+	item.replacement.name = "."
+	item.replacement.path = item.stage
 	cleanup = false
 	return item, nil
 }
@@ -463,6 +485,14 @@ func (p *preparedTargetRestore) apply() error {
 	default:
 		return p.applyMerge()
 	}
+}
+
+func (p *preparedTargetRestore) applyStageMetadata() error {
+	if (p.mode == RestoreReplace && p.inspection.IsMountPoint) ||
+		(p.mode == RestoreMerge && p.inspection.Exists) {
+		return nil
+	}
+	return restoreDirectoryMetadata(p.stageDirs)
 }
 
 func (p *preparedTargetRestore) applyDirectoryReplace() error {
@@ -501,7 +531,7 @@ func (p *preparedTargetRestore) applyMountPointReplace() error {
 		}
 		p.installed = append(p.installed, name)
 	}
-	if err := applyDirectoryMetadata(p.target, p.replacement); err != nil {
+	if err := applyStageDirectoryMetadata(p.stageDirs, p.target); err != nil {
 		return err
 	}
 	return nil
@@ -528,10 +558,23 @@ func (p *preparedTargetRestore) applyMerge() error {
 		}
 		p.appliedMerge[len(p.appliedMerge)-1].installed = true
 	}
-	if err := applyMergeDirectoryMetadata(p.plan.mergedDirectories); err != nil {
+	if err := applyStageDirectoryMetadata(p.stageDirs, p.target); err != nil {
 		return err
 	}
 	return nil
+}
+
+func applyStageDirectoryMetadata(stageDirs []directoryMetadata, target string) error {
+	metadata := make([]directoryMetadata, len(stageDirs))
+	for index, item := range stageDirs {
+		metadata[index] = item
+		if item.name == "." {
+			metadata[index].path = target
+		} else {
+			metadata[index].path = filepath.Join(target, filepath.FromSlash(item.name))
+		}
+	}
+	return restoreDirectoryMetadata(metadata)
 }
 
 func (p *preparedTargetRestore) rollback() error {
@@ -632,13 +675,25 @@ func (p *preparedTargetRestore) discard() error {
 	return nil
 }
 
-func copyTree(source, destination string) error {
-	type directory struct {
-		path string
-		info fs.FileInfo
+type restoreHardlinkState struct {
+	links map[fileIdentity]string
+}
+
+func copyTree(source, destination string, hardlinks *restoreHardlinkState) ([]directoryMetadata, error) {
+	if err := os.Mkdir(destination, 0o700); err != nil {
+		return nil, fmt.Errorf("create restore stage: %w", err)
 	}
-	var directories []directory
-	err := filepath.WalkDir(source, func(name string, entry fs.DirEntry, walkErr error) error {
+	rootMetadata, err := readFileMetadata(source)
+	if err != nil {
+		return nil, fmt.Errorf("inspect restore source %s: %w", source, err)
+	}
+	if rootMetadata.rawMode&unix.S_IFMT == unix.S_IFDIR {
+		if err := os.Chmod(source, rootMetadata.mode|0o700); err != nil {
+			return nil, fmt.Errorf("make restore source traversable: %w", err)
+		}
+	}
+	var directories []directoryMetadata
+	err = filepath.WalkDir(source, func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("walk restore source %s: %w", name, walkErr)
 		}
@@ -650,70 +705,97 @@ func copyTree(source, destination string) error {
 		if relative != "." {
 			target = filepath.Join(destination, relative)
 		}
-		info, err := os.Lstat(name)
-		if err != nil {
-			return fmt.Errorf("inspect restore source %s: %w", name, err)
-		}
-		switch {
-		case info.IsDir():
-			if err := os.Mkdir(target, 0o700); err != nil {
-				return fmt.Errorf("create restore directory %s: %w", relative, err)
+		metadata := rootMetadata
+		if name != source {
+			metadata, err = readFileMetadata(name)
+			if err != nil {
+				return fmt.Errorf("inspect restore source %s: %w", name, err)
 			}
-			directories = append(directories, directory{path: target, info: info})
-		case info.Mode().IsRegular():
-			if err := copyRegularFile(name, target, info); err != nil {
+		}
+		identity := fileIdentity{dev: metadata.dev, ino: metadata.ino}
+		if metadata.nlink > 1 && metadata.rawMode&unix.S_IFMT != unix.S_IFDIR {
+			if first, ok := hardlinks.links[identity]; ok {
+				if err := os.Link(first, target); err != nil {
+					return fmt.Errorf("restore hard link %s to %s: %w", relative, first, err)
+				}
+				return nil
+			}
+		}
+
+		switch metadata.rawMode & unix.S_IFMT {
+		case unix.S_IFDIR:
+			if name != source {
+				if err := os.Chmod(name, metadata.mode|0o700); err != nil {
+					return fmt.Errorf("make restore source directory traversable %s: %w", relative, err)
+				}
+			}
+			if relative != "." {
+				if err := os.Mkdir(target, 0o700); err != nil {
+					return fmt.Errorf("create restore directory %s: %w", relative, err)
+				}
+			}
+			name := "."
+			if relative != "." {
+				name = filepath.ToSlash(relative)
+			}
+			directories = append(directories, directoryMetadata{name: name, path: target, metadata: metadata})
+		case unix.S_IFREG:
+			if err := copyRegularFile(name, target, metadata); err != nil {
 				return err
 			}
-		case info.Mode()&os.ModeSymlink != 0:
+		case unix.S_IFLNK:
 			link, err := os.Readlink(name)
 			if err != nil {
 				return fmt.Errorf("read restore symlink %s: %w", relative, err)
 			}
-			if err := validateArchiveSymlink(filepath.ToSlash(relative), link); err != nil {
-				return fmt.Errorf("unsafe restore symlink %s: %w", relative, err)
+			if link == "" || strings.ContainsRune(link, '\x00') {
+				return fmt.Errorf("restore symlink %s has an invalid target", relative)
 			}
 			if err := os.Symlink(link, target); err != nil {
 				return fmt.Errorf("create restore symlink %s: %w", relative, err)
 			}
-			if !info.ModTime().IsZero() {
-				timestamp := unix.NsecToTimespec(info.ModTime().UnixNano())
-				if err := unix.UtimesNanoAt(unix.AT_FDCWD, target, []unix.Timespec{timestamp, timestamp}, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-					return fmt.Errorf("restore symlink timestamp %s: %w", relative, err)
-				}
+			if err := applyFileMetadata(target, metadata, true); err != nil {
+				return err
+			}
+		case unix.S_IFIFO, unix.S_IFCHR, unix.S_IFBLK:
+			if err := createSpecialNode(target, metadata.rawMode, metadata.rdev); err != nil {
+				return fmt.Errorf("create restore special file %s: %w", relative, err)
+			}
+			if err := applyFileMetadata(target, metadata, false); err != nil {
+				return err
 			}
 		default:
 			return fmt.Errorf("unsupported extracted file type at %s", relative)
 		}
+		if metadata.nlink > 1 && metadata.rawMode&unix.S_IFMT != unix.S_IFDIR {
+			hardlinks.links[identity] = target
+		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for i := len(directories) - 1; i >= 0; i-- {
-		item := directories[i]
-		if err := os.Chmod(item.path, item.info.Mode()); err != nil {
-			return fmt.Errorf("restore directory permissions for %s: %w", item.path, err)
-		}
-		if !item.info.ModTime().IsZero() {
-			if err := os.Chtimes(item.path, item.info.ModTime(), item.info.ModTime()); err != nil {
-				return fmt.Errorf("restore directory timestamp for %s: %w", item.path, err)
-			}
-		}
-	}
-	return nil
+	return directories, nil
 }
 
-func copyRegularFile(source, destination string, info fs.FileInfo) error {
+func copyRegularFile(source, destination string, metadata fileMetadata) error {
 	input, err := os.Open(source)
 	if err != nil {
 		return fmt.Errorf("open restore source file %s: %w", source, err)
 	}
 	defer input.Close()
+	extents, sparse, err := fileDataExtents(input, metadata.size)
+	if err != nil {
+		return err
+	}
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("rewind restore source file %s: %w", source, err)
+	}
 	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("create restore file %s: %w", destination, err)
 	}
-	_, copyErr := io.CopyN(output, input, info.Size())
+	copyErr := copyFileData(output, input, metadata.size, extents, sparse)
 	closeErr := output.Close()
 	if copyErr != nil {
 		return fmt.Errorf("copy restore file %s: %w", source, copyErr)
@@ -721,15 +803,32 @@ func copyRegularFile(source, destination string, info fs.FileInfo) error {
 	if closeErr != nil {
 		return fmt.Errorf("close restore file %s: %w", destination, closeErr)
 	}
-	if err := os.Chmod(destination, info.Mode()); err != nil {
-		return fmt.Errorf("restore file permissions for %s: %w", destination, err)
-	}
-	if !info.ModTime().IsZero() {
-		if err := os.Chtimes(destination, info.ModTime(), info.ModTime()); err != nil {
-			return fmt.Errorf("restore file timestamp for %s: %w", destination, err)
-		}
+	if err := applyFileMetadata(destination, metadata, false); err != nil {
+		return err
 	}
 	return nil
+}
+
+func copyFileData(output, input *os.File, size int64, extents []sparseExtent, sparse bool) error {
+	if !sparse {
+		_, err := io.CopyN(output, input, size)
+		return err
+	}
+	for _, extent := range extents {
+		if _, err := output.Seek(extent.offset, io.SeekStart); err != nil {
+			return err
+		}
+		section := io.NewSectionReader(input, extent.offset, extent.length)
+		if _, err := io.CopyN(output, section, extent.length); err != nil {
+			return err
+		}
+	}
+	return output.Truncate(size)
+}
+
+func createSpecialNode(path string, rawMode uint32, device uint64) error {
+	mode := rawMode & (unix.S_IFMT | 0o7777)
+	return unix.Mknod(path, mode, int(device))
 }
 
 // ExtractTo validates and extracts an archive into an existing empty directory.
@@ -766,15 +865,18 @@ func extractTo(encryptedPath, destination, password string) error {
 	}
 	defer root.Close()
 
-	tarReader := tar.NewReader(gzipReader)
+	recorder := &recordingReader{reader: gzipReader}
+	tarReader := tar.NewReader(recorder)
 	rootName := ""
 	directories := make([]directoryEntryMetadata, 0)
-	created := make(map[string]struct{})
 	explicit := make(map[string]struct{})
 	symlinks := make(map[string]struct{})
+	kinds := make(map[string]uint32)
 
 	for {
+		recorder.begin()
 		header, err := tarReader.Next()
+		captured := recorder.end()
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -808,21 +910,20 @@ func extractTo(encryptedPath, destination, password string) error {
 			return fmt.Errorf("archive path traverses a symbolic link: %s", cleanName)
 		}
 
-		mode := tarMode(header.Mode)
+		metadata := fileMetadataFromHeader(header)
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if relative == "" {
-				directories = append(directories, directoryEntryMetadata{name: ".", mode: mode, modTime: header.ModTime})
+				directories = append(directories, directoryEntryMetadata{name: ".", metadata: metadata})
+				kinds[relative] = unix.S_IFDIR
 				continue
 			}
-			if _, ok := created[relative]; !ok {
-				if err := root.MkdirAll(relative, 0o755); err != nil {
-					return fmt.Errorf("create archive directory %s: %w", relative, err)
-				}
-				created[relative] = struct{}{}
+			if err := root.MkdirAll(relative, 0o755); err != nil {
+				return fmt.Errorf("create archive directory %s: %w", relative, err)
 			}
-			directories = append(directories, directoryEntryMetadata{name: relative, mode: mode, modTime: header.ModTime})
-		case tar.TypeReg, tar.TypeRegA:
+			directories = append(directories, directoryEntryMetadata{name: relative, metadata: metadata})
+			kinds[relative] = unix.S_IFDIR
+		case tar.TypeReg, tar.TypeRegA, tar.TypeGNUSparse:
 			if header.Size < 0 {
 				return fmt.Errorf("archive file %s has a negative size", relative)
 			}
@@ -836,7 +937,15 @@ func extractTo(encryptedPath, destination, password string) error {
 			if err != nil {
 				return fmt.Errorf("create restored file %s: %w", relative, err)
 			}
-			_, copyErr := io.CopyN(file, tarReader, header.Size)
+			extents, sparse, sparseErr := sparseExtents(header, captured)
+			var copyErr error
+			if sparseErr != nil {
+				copyErr = sparseErr
+			} else if sparse {
+				copyErr = extractSparseFile(file, tarReader, header.Size, extents)
+			} else {
+				_, copyErr = io.CopyN(file, tarReader, header.Size)
+			}
 			closeErr := file.Close()
 			if copyErr != nil {
 				return fmt.Errorf("extract restored file %s: %w", relative, copyErr)
@@ -844,20 +953,16 @@ func extractTo(encryptedPath, destination, password string) error {
 			if closeErr != nil {
 				return fmt.Errorf("close restored file %s: %w", relative, closeErr)
 			}
-			if err := root.Chmod(relative, mode); err != nil {
-				return fmt.Errorf("restore permissions for %s: %w", relative, err)
+			if err := applyFileMetadata(filepath.Join(destination, filepath.FromSlash(relative)), metadata, false); err != nil {
+				return err
 			}
-			if !header.ModTime.IsZero() {
-				if err := root.Chtimes(relative, header.ModTime, header.ModTime); err != nil {
-					return fmt.Errorf("restore timestamps for %s: %w", relative, err)
-				}
-			}
+			kinds[relative] = unix.S_IFREG
 		case tar.TypeSymlink:
 			if relative == "" {
 				return errors.New("archive root cannot be a symbolic link")
 			}
-			if err := validateArchiveSymlink(relative, header.Linkname); err != nil {
-				return fmt.Errorf("unsafe archive symlink %s: %w", relative, err)
+			if err := validateLinkTarget(header.Linkname); err != nil {
+				return fmt.Errorf("invalid archive symlink %s: %w", relative, err)
 			}
 			if err := root.MkdirAll(path.Dir(relative), 0o755); err != nil {
 				return fmt.Errorf("create parent for symlink %s: %w", relative, err)
@@ -866,12 +971,58 @@ func extractTo(encryptedPath, destination, password string) error {
 				return fmt.Errorf("create restored symlink %s: %w", relative, err)
 			}
 			symlinks[relative] = struct{}{}
-			if !header.ModTime.IsZero() {
-				timestamp := unix.NsecToTimespec(header.ModTime.UnixNano())
-				fullPath := filepath.Join(destination, filepath.FromSlash(relative))
-				if err := unix.UtimesNanoAt(unix.AT_FDCWD, fullPath, []unix.Timespec{timestamp, timestamp}, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-					return fmt.Errorf("restore timestamps for symlink %s: %w", relative, err)
-				}
+			if err := applyFileMetadata(filepath.Join(destination, filepath.FromSlash(relative)), metadata, true); err != nil {
+				return err
+			}
+			kinds[relative] = unix.S_IFLNK
+		case tar.TypeLink:
+			if relative == "" {
+				return errors.New("archive root cannot be a hard link")
+			}
+			targetName, targetRoot, targetRelative, err := safeArchiveName(header.Linkname)
+			if err != nil {
+				return fmt.Errorf("archive hard link %s has an invalid target: %w", relative, err)
+			}
+			if targetRoot != rootName || targetRelative == "" {
+				return fmt.Errorf("archive hard link %s targets an invalid archive path %s", relative, targetName)
+			}
+			targetKind, ok := kinds[targetRelative]
+			if !ok {
+				return fmt.Errorf("archive hard link %s targets a path that has not appeared: %s", relative, targetName)
+			}
+			if hasSymlinkAncestor(targetRelative, symlinks) {
+				return fmt.Errorf("archive hard link %s traverses a symbolic link: %s", relative, targetName)
+			}
+			if err := root.MkdirAll(path.Dir(relative), 0o755); err != nil {
+				return fmt.Errorf("create parent for hard link %s: %w", relative, err)
+			}
+			if err := root.Link(targetRelative, relative); err != nil {
+				return fmt.Errorf("create restored hard link %s: %w", relative, err)
+			}
+			if targetKind == unix.S_IFLNK {
+				symlinks[relative] = struct{}{}
+			}
+			kinds[relative] = targetKind
+		case tar.TypeFifo, tar.TypeChar, tar.TypeBlock:
+			if relative == "" {
+				return errors.New("archive root cannot be a special file")
+			}
+			if err := root.MkdirAll(path.Dir(relative), 0o755); err != nil {
+				return fmt.Errorf("create parent for special file %s: %w", relative, err)
+			}
+			if err := createArchiveNode(root, relative, header); err != nil {
+				return err
+			}
+			if err := applyFileMetadata(filepath.Join(destination, filepath.FromSlash(relative)), metadata, false); err != nil {
+				return err
+			}
+			switch header.Typeflag {
+			case tar.TypeFifo:
+				kinds[relative] = unix.S_IFIFO
+			case tar.TypeChar:
+				kinds[relative] = unix.S_IFCHR
+			case tar.TypeBlock:
+				kinds[relative] = unix.S_IFBLK
 			}
 		default:
 			return fmt.Errorf("unsupported tar entry type %d at %s", header.Typeflag, cleanName)
@@ -883,13 +1034,12 @@ func extractTo(encryptedPath, destination, password string) error {
 
 	for i := len(directories) - 1; i >= 0; i-- {
 		entry := directories[i]
-		if err := root.Chmod(entry.name, entry.mode); err != nil {
-			return fmt.Errorf("restore directory permissions for %s: %w", entry.name, err)
+		fullPath := destination
+		if entry.name != "." {
+			fullPath = filepath.Join(destination, filepath.FromSlash(entry.name))
 		}
-		if !entry.modTime.IsZero() {
-			if err := root.Chtimes(entry.name, entry.modTime, entry.modTime); err != nil {
-				return fmt.Errorf("restore directory timestamps for %s: %w", entry.name, err)
-			}
+		if err := applyFileMetadata(fullPath, entry.metadata, false); err != nil {
+			return err
 		}
 	}
 
@@ -898,6 +1048,32 @@ func extractTo(encryptedPath, destination, password string) error {
 	}
 	if err := gzipReader.Close(); err != nil {
 		return fmt.Errorf("close gzip archive: %w", err)
+	}
+	return nil
+}
+
+func createArchiveNode(root *os.Root, relative string, header *tar.Header) error {
+	parent, err := root.Open(path.Dir(relative))
+	if err != nil {
+		return fmt.Errorf("open parent for special file %s: %w", relative, err)
+	}
+	defer parent.Close()
+	mode := uint32(header.Mode & 0o7777)
+	device := 0
+	switch header.Typeflag {
+	case tar.TypeFifo:
+		mode |= unix.S_IFIFO
+	case tar.TypeChar:
+		mode |= unix.S_IFCHR
+		device = int(unix.Mkdev(uint32(header.Devmajor), uint32(header.Devminor)))
+	case tar.TypeBlock:
+		mode |= unix.S_IFBLK
+		device = int(unix.Mkdev(uint32(header.Devmajor), uint32(header.Devminor)))
+	default:
+		return fmt.Errorf("unsupported special file type %d at %s", header.Typeflag, relative)
+	}
+	if err := unix.Mknodat(int(parent.Fd()), path.Base(relative), mode, device); err != nil {
+		return fmt.Errorf("create special file %s: %w", relative, err)
 	}
 	return nil
 }
@@ -931,13 +1107,9 @@ func safeArchiveName(name string) (clean, root, relative string, err error) {
 	return clean, root, relative, nil
 }
 
-func validateArchiveSymlink(relative, target string) error {
-	if target == "" || path.IsAbs(target) || strings.ContainsRune(target, '\x00') {
-		return errors.New("empty, absolute, or invalid link target")
-	}
-	resolved := path.Clean(path.Join(path.Dir(relative), target))
-	if resolved == ".." || strings.HasPrefix(resolved, "../") {
-		return errors.New("link target escapes restored directory")
+func validateLinkTarget(target string) error {
+	if target == "" || strings.ContainsRune(target, '\x00') {
+		return errors.New("empty or invalid link target")
 	}
 	return nil
 }

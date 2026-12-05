@@ -252,7 +252,15 @@ func (a *App) upload(cfg config.Config, profile config.Profile, yes bool) int {
 	}
 
 	a.terminal.printf(language, "正在创建加密归档 %s\n", "Creating encrypted archive %s\n", name)
-	if err := backup.CreateEncryptedArchive(profile.SourceDirs, profile.Name, profile.EncryptionPassword(cfg), localPath); err != nil {
+	if err := backup.CreateEncryptedArchive(backup.ArchiveOptions{
+		SourceDirs:  profile.SourceDirs,
+		Profile:     profile.Name,
+		Password:    profile.EncryptionPassword(cfg),
+		Destination: localPath,
+		OnWarning: func(path string) {
+			fmt.Fprintf(a.Err, "警告：忽略 Unix 套接字 %s\nWarning: ignoring Unix socket %s\n", path, path)
+		},
+	}); err != nil {
 		return a.commandFailure(language, err)
 	}
 	info, err := os.Stat(localPath)

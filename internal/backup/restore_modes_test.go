@@ -86,7 +86,7 @@ func TestMountPointReplaceKeepsRootInodeAndAppliesArchiveMetadata(t *testing.T) 
 	rootTime := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	chmodTime(t, target, rootTime)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{target}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{target}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -139,7 +139,7 @@ func TestMergeOverridesConflictsAndKeepsUnrelatedContent(t *testing.T) {
 	chmodTime(t, source, rootTime)
 	chmodTime(t, filepath.Join(source, "merged"), rootTime.Add(time.Hour))
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -223,7 +223,7 @@ func TestMergeAppliesProfileModeAcrossMultipleDirectoriesAndLabelsEvents(t *test
 	writeFile(t, filepath.Join(first, "current.txt"), []byte("archived"), 0o640)
 	writeFile(t, filepath.Join(second, "nested", "archived.txt"), []byte("archived nested"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{first, second}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{first, second}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -280,7 +280,7 @@ func TestRestoreRollsBackAllTargetsWhenLaterTargetFails(t *testing.T) {
 	writeFile(t, filepath.Join(first, "archived-first.txt"), []byte("first"), 0o600)
 	writeFile(t, filepath.Join(second, "archived-second.txt"), []byte("second"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{first, second}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{first, second}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(first, "current-first.txt"), []byte("current first"), 0o640)
@@ -324,7 +324,7 @@ func TestMergeRollsBackAllTargetsWhenLaterTargetFails(t *testing.T) {
 	writeFile(t, filepath.Join(first, "current.txt"), []byte("archived first"), 0o600)
 	writeFile(t, filepath.Join(second, "current.txt"), []byte("archived second"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{first, second}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{first, second}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(first, "current.txt"), []byte("changed first"), 0o640)
@@ -372,7 +372,7 @@ func TestRestorePreflightsAllTargetsBeforeChangingEarlierTargets(t *testing.T) {
 	writeFile(t, filepath.Join(first, "file"), []byte("archived"), 0o600)
 	writeFile(t, filepath.Join(second, "file"), []byte("archived"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{first, second}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{first, second}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(first, "sentinel"), []byte("keep"), 0o640)
@@ -403,7 +403,7 @@ func TestMergeDoesNotFollowTargetSymlinkDuringReplacement(t *testing.T) {
 	mustMkdir(t, filepath.Join(source, "link"), 0o755)
 	writeFile(t, filepath.Join(source, "link", "inside"), []byte("safe"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	outside := filepath.Join(base, "outside")
@@ -434,7 +434,7 @@ func TestMergeRejectsSymlinkTargetRoot(t *testing.T) {
 	mustMkdir(t, source, 0o755)
 	writeFile(t, filepath.Join(source, "file"), []byte("new"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	outside := filepath.Join(base, "outside")
@@ -465,7 +465,7 @@ func TestReplaceReplacesSymlinkTargetWithoutWritingThroughIt(t *testing.T) {
 	mustMkdir(t, source, 0o755)
 	writeFile(t, filepath.Join(source, "file"), []byte("new"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	outside := filepath.Join(base, "outside")
@@ -539,7 +539,7 @@ func TestMergeRollsBackAndDoesNotNotifyItemsOnFailure(t *testing.T) {
 	mustMkdir(t, source, 0o755)
 	writeFile(t, filepath.Join(source, "current.txt"), []byte("new"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	target := source
@@ -587,7 +587,7 @@ func TestMergeReportsBothRestoreAndRollbackErrors(t *testing.T) {
 	mustMkdir(t, source, 0o755)
 	writeFile(t, filepath.Join(source, "current.txt"), []byte("new"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{source}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{source}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	target := source
@@ -663,7 +663,7 @@ func TestExtractRejectsReservedTransactionPaths(t *testing.T) {
 	}
 }
 
-func TestRestoreRejectsSymlinkEscapingAfterSourceTreeUnwrap(t *testing.T) {
+func TestRestorePreservesEscapingSymlinkWithoutFollowingIt(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	target := filepath.Join(base, "target")
@@ -671,21 +671,28 @@ func TestRestoreRejectsSymlinkEscapingAfterSourceTreeUnwrap(t *testing.T) {
 	writeFile(t, filepath.Join(target, "sentinel.txt"), []byte("keep"), 0o600)
 	manifest := []byte("version: 1\nprofile: app\nsource_dirs:\n  - " + target + "\n")
 	archivePath := filepath.Join(base, "crafted.age")
+	uid, gid := os.Geteuid(), os.Getegid()
 	writeTestArchive(t, archivePath, "secret", []tar.Header{
-		{Name: "archive/", Typeflag: tar.TypeDir, Mode: 0o700},
-		{Name: "archive/manifest.yaml", Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(manifest))},
-		{Name: "archive/sources/", Typeflag: tar.TypeDir, Mode: 0o700},
-		{Name: "archive/sources/0000/", Typeflag: tar.TypeDir, Mode: 0o700},
-		{Name: "archive/sources/0000/link", Typeflag: tar.TypeSymlink, Linkname: "../..", Mode: 0o777},
+		{Name: "archive/", Typeflag: tar.TypeDir, Mode: 0o700, Uid: uid, Gid: gid},
+		{Name: "archive/manifest.yaml", Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(manifest)), Uid: uid, Gid: gid},
+		{Name: "archive/sources/", Typeflag: tar.TypeDir, Mode: 0o700, Uid: uid, Gid: gid},
+		{Name: "archive/sources/0000/", Typeflag: tar.TypeDir, Mode: 0o700, Uid: uid, Gid: gid},
+		{Name: "archive/sources/0000/link", Typeflag: tar.TypeSymlink, Linkname: "../..", Mode: 0o777, Uid: uid, Gid: gid},
 	}, manifest)
 
 	err := Restore(archivePath, []string{target}, "secret", RestoreOptions{Mode: RestoreReplace})
-	if err == nil || !strings.Contains(err.Error(), "link target escapes restored directory") {
-		t.Fatalf("Restore() error = %v, want escaping symlink error", err)
+	if err != nil {
+		t.Fatalf("Restore() error = %v", err)
 	}
-	readFileEqual(t, filepath.Join(target, "sentinel.txt"), []byte("keep"))
-	if _, err := os.Lstat(filepath.Join(target, "link")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("crafted symlink was installed: %v", err)
+	link, err := os.Readlink(filepath.Join(target, "link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link != "../.." {
+		t.Fatalf("symlink target = %q, want ../..", link)
+	}
+	if _, err := os.Lstat(filepath.Join(target, "sentinel.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replace kept an archive-external sentinel: %v", err)
 	}
 }
 
@@ -696,7 +703,7 @@ func mountReplaceFixture(t *testing.T) (string, string, string) {
 	mustMkdir(t, target, 0o755)
 	writeFile(t, filepath.Join(target, "new.txt"), []byte("new"), 0o600)
 	archivePath := filepath.Join(base, "archive.age")
-	if err := CreateEncryptedArchive([]string{target}, "app", "secret", archivePath); err != nil {
+	if err := CreateEncryptedArchive(testArchiveOptions([]string{target}, archivePath)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(target, "new.txt")); err != nil {
