@@ -591,7 +591,7 @@ func TestConfigPersistsMissingLanguageBeforePromptsComplete(t *testing.T) {
 	var out, errOut bytes.Buffer
 	application := New("test", strings.NewReader("2\n"), &out, &errOut, true)
 	application.ConfigPath = configPath
-	if code := application.Run([]string{"--config"}); code == 0 {
+	if code := application.Run([]string{"--config=settings"}); code == 0 {
 		t.Fatal("config command unexpectedly completed after input ended")
 	}
 	reloaded, err := config.Load(configPath)
@@ -600,6 +600,168 @@ func TestConfigPersistsMissingLanguageBeforePromptsComplete(t *testing.T) {
 	}
 	if reloaded.Language != config.LanguageEnglish || !reloaded.LanguageConfigured() {
 		t.Fatalf("language was not persisted immediately: %q configured=%v", reloaded.Language, reloaded.LanguageConfigured())
+	}
+}
+
+func TestConfigSettingsUpdatesOnlyGlobalSettings(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    "https://old.example/dav",
+		Username:   "old-user",
+		Password:   "old-webdav-password",
+		Auth:       config.AuthDigest,
+		RemoteRoot: "/old-root",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "old-work")
+	cfg.Archive.Password = "old-archive-password"
+	cfg.Profiles = []config.Profile{{
+		Name:            "app",
+		SourceDirs:      []string{source},
+		RestoreMode:     config.RestoreMerge,
+		RemoteDir:       "/app",
+		Password:        "profile-password",
+		MultipartUpload: true,
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newWork := filepath.Join(base, "new-work")
+	input := strings.Join([]string{
+		"https://new.example/dav/",
+		"new-user",
+		"new-webdav-password",
+		"1",
+		"/new-root",
+		"",
+		"",
+		newWork,
+		"128",
+		"2",
+		"1",
+		"new-archive-password",
+	}, "\n")
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader(input), &out, &errOut, true)
+	application.ConfigPath = configPath
+	if code := application.Run([]string{"--config=settings"}); code != 0 {
+		t.Fatalf("config settings code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
+	}
+	if strings.Contains(out.String(), "Profiles:") || strings.Contains(out.String(), "备份项：") {
+		t.Fatalf("settings command entered the profile editor: %q", out.String())
+	}
+
+	after, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(after.Profiles, before.Profiles) {
+		t.Fatalf("settings command changed profiles\nbefore: %#v\nafter:  %#v", before.Profiles, after.Profiles)
+	}
+	if after.Language != config.LanguageEnglish || !after.LanguageConfigured() {
+		t.Fatalf("settings command changed language to %q (configured=%v)", after.Language, after.LanguageConfigured())
+	}
+	if after.WebDAV.BaseURL != "https://new.example/dav" ||
+		after.WebDAV.Username != "new-user" ||
+		after.WebDAV.Password != "new-webdav-password" ||
+		after.WebDAV.Auth != config.AuthBasic ||
+		after.WebDAV.RemoteRoot != "/new-root" {
+		t.Fatalf("updated WebDAV = %+v", after.WebDAV)
+	}
+	if after.Storage.TempDir != newWork {
+		t.Fatalf("temp dir = %q, want %q", after.Storage.TempDir, newWork)
+	}
+	if after.Upload.PartSizeMiB != 128 || after.Upload.Concurrency != 2 || after.Upload.Retries != 1 {
+		t.Fatalf("updated upload = %+v", after.Upload)
+	}
+	if after.Archive.Password != "new-archive-password" {
+		t.Fatal("settings command did not update the default archive password")
+	}
+}
+
+func TestConfigProfilesUpdatesOnlyProfiles(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    "https://example.com/dav",
+		Username:   "user",
+		Password:   "webdav-password",
+		Auth:       config.AuthDigest,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-password"
+	cfg.Upload = config.UploadConfig{PartSizeMiB: 64, Concurrency: 3, Retries: 2}
+	cfg.Profiles = []config.Profile{{
+		Name:        "app",
+		SourceDirs:  []string{source},
+		RestoreMode: config.RestoreReplace,
+		RemoteDir:   "/app",
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input := strings.Join([]string{
+		"2",
+		"1",
+		"renamed",
+		"",
+		"/renamed",
+		"",
+		"",
+		"2",
+		"4",
+	}, "\n")
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader(input), &out, &errOut, true)
+	application.ConfigPath = configPath
+	if code := application.Run([]string{"--config=profiles"}); code != 0 {
+		t.Fatalf("config profiles code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
+	}
+	if strings.Contains(out.String(), "WebDAV URL") || strings.Contains(out.String(), "WebDAV 地址") {
+		t.Fatalf("profiles command entered global settings: %q", out.String())
+	}
+
+	after, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(after.WebDAV, before.WebDAV) ||
+		!reflect.DeepEqual(after.Storage, before.Storage) ||
+		!reflect.DeepEqual(after.Archive, before.Archive) ||
+		!reflect.DeepEqual(after.Upload, before.Upload) {
+		t.Fatalf("profiles command changed global settings\nbefore: %+v %+v %+v %+v\nafter:  %+v %+v %+v %+v",
+			before.WebDAV, before.Storage, before.Archive, before.Upload,
+			after.WebDAV, after.Storage, after.Archive, after.Upload)
+	}
+	if after.Language != config.LanguageEnglish || !after.LanguageConfigured() {
+		t.Fatalf("profiles command changed language to %q (configured=%v)", after.Language, after.LanguageConfigured())
+	}
+	if len(after.Profiles) != 1 ||
+		after.Profiles[0].Name != "renamed" ||
+		after.Profiles[0].RemoteDir != "/renamed" ||
+		after.Profiles[0].RestoreMode != config.RestoreMerge {
+		t.Fatalf("updated profiles = %#v", after.Profiles)
 	}
 }
 
@@ -658,12 +820,24 @@ func TestMenuSwitchLanguagePersistsAndChangesSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	input := strings.NewReader("\n5\n1\n0\n")
+	input := strings.NewReader("\n6\n1\n0\n")
 	var out, errOut bytes.Buffer
 	application := New("test", input, &out, &errOut, true)
 	application.ConfigPath = configPath
 	if code := application.Run(nil); code != 0 {
 		t.Fatalf("Run() code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "4. Edit profiles") ||
+		!strings.Contains(out.String(), "5. Update settings") ||
+		!strings.Contains(out.String(), "6. Switch language") ||
+		!strings.Contains(out.String(), "7. Resume an unfinished multipart upload") {
+		t.Fatalf("English menu numbering = %q", out.String())
+	}
+	if !strings.Contains(out.String(), "4. 编辑备份项") ||
+		!strings.Contains(out.String(), "5. 更新配置") ||
+		!strings.Contains(out.String(), "6. 切换语言") ||
+		!strings.Contains(out.String(), "7. 继续未完成的分片上传") {
+		t.Fatalf("Chinese menu numbering = %q", out.String())
 	}
 	if got := strings.Count(out.String(), "请选择操作"); got != 1 {
 		t.Fatalf("menu did not switch to Chinese after language change: %q", out.String())
@@ -677,6 +851,149 @@ func TestMenuSwitchLanguagePersistsAndChangesSession(t *testing.T) {
 	}
 	if !reflect.DeepEqual(reloaded.Profiles, cfg.Profiles) {
 		t.Fatalf("language switch changed profiles: %#v", reloaded.Profiles)
+	}
+}
+
+func TestMenuSeparatesProfileAndSettingsEditors(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    "https://old.example/dav",
+		Username:   "old-user",
+		Password:   "webdav-password",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-password"
+	cfg.Profiles = []config.Profile{{
+		Name:        "app",
+		SourceDirs:  []string{source},
+		RestoreMode: config.RestoreAsk,
+		RemoteDir:   "/app",
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	input := strings.Join([]string{
+		"",
+		"4",
+		"2",
+		"1",
+		"renamed",
+		"",
+		"/renamed",
+		"",
+		"",
+		"",
+		"4",
+		"5",
+		"https://new.example/dav",
+		"new-user",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"0",
+	}, "\n")
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader(input), &out, &errOut, true)
+	application.ConfigPath = configPath
+	if code := application.Run(nil); code != 0 {
+		t.Fatalf("Run() code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
+	}
+	if got := strings.Count(out.String(), "Select an operation"); got != 3 {
+		t.Fatalf("menu did not return after both saved editors: %d menu prompts, output = %q", got, out.String())
+	}
+	settingsStart := strings.Index(out.String(), "WebDAV URL")
+	if settingsStart < 0 || strings.Contains(out.String()[settingsStart:], "Profiles:") {
+		t.Fatalf("profile editor ran during settings update: output = %q", out.String())
+	}
+
+	reloaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Profiles) != 1 ||
+		reloaded.Profiles[0].Name != "renamed" ||
+		reloaded.Profiles[0].RemoteDir != "/renamed" ||
+		reloaded.Profiles[0].RestoreMode != config.RestoreAsk {
+		t.Fatalf("menu profile edit was lost: %#v", reloaded.Profiles)
+	}
+	if reloaded.WebDAV.BaseURL != "https://new.example/dav" ||
+		reloaded.WebDAV.Username != "new-user" ||
+		reloaded.WebDAV.Password != "webdav-password" {
+		t.Fatalf("menu settings edit = %+v", reloaded.WebDAV)
+	}
+	if reloaded.Language != config.LanguageEnglish {
+		t.Fatalf("menu settings changed language to %q", reloaded.Language)
+	}
+}
+
+func TestMenuFirstRunCompletesSetupBeforeShowingMenu(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	input := strings.Join([]string{
+		"2",
+		"",
+		"http://example.com/dav",
+		"user",
+		"webdav-password",
+		"",
+		"",
+		"",
+		"",
+		filepath.Join(base, "work"),
+		"",
+		"",
+		"",
+		"archive-password",
+		"1",
+		"app",
+		source,
+		"",
+		"",
+		"",
+		"",
+		"",
+		"4",
+		"0",
+	}, "\n")
+	var out, errOut bytes.Buffer
+	application := New("test", strings.NewReader(input), &out, &errOut, true)
+	application.ConfigPath = configPath
+	if code := application.Run(nil); code != 0 {
+		t.Fatalf("Run() code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
+	}
+	profilesIndex := strings.Index(out.String(), "Profiles:")
+	menuIndex := strings.Index(out.String(), "\n1. Upload backup")
+	if profilesIndex < 0 || menuIndex < 0 || menuIndex < profilesIndex {
+		t.Fatalf("menu appeared before first-run setup completed: %q", out.String())
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Language != config.LanguageEnglish ||
+		cfg.WebDAV.BaseURL != "http://example.com/dav" ||
+		len(cfg.Profiles) != 1 ||
+		cfg.Profiles[0].RestoreMode != config.RestoreAsk {
+		t.Fatalf("first-run config = %+v", cfg)
 	}
 }
 
@@ -927,6 +1244,13 @@ func TestExplicitHelpUsesConfiguredLanguage(t *testing.T) {
 	if !strings.Contains(out.String(), "--resume") {
 		t.Fatalf("help output does not document --resume: %q", out.String())
 	}
+	if !strings.Contains(out.String(), "--config=profiles") ||
+		!strings.Contains(out.String(), "--config=settings") {
+		t.Fatalf("help output does not document both config commands: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "replace, merge, or ask") {
+		t.Fatalf("help output does not document all restore modes: %q", out.String())
+	}
 }
 
 func TestParseOptions(t *testing.T) {
@@ -934,6 +1258,7 @@ func TestParseOptions(t *testing.T) {
 	tests := []struct {
 		args    []string
 		command string
+		section string
 		profile string
 		yes     bool
 		merge   bool
@@ -945,12 +1270,18 @@ func TestParseOptions(t *testing.T) {
 		{args: []string{"--download", "app", "--merge"}, command: commandDownload, profile: "app", merge: true},
 		{args: []string{"--resume", "app"}, command: commandResume, profile: "app"},
 		{args: []string{"--resume=app"}, command: commandResume, profile: "app"},
+		{args: []string{"--config=profiles"}, command: commandConfig, section: configSectionProfiles},
+		{args: []string{"--config=settings"}, command: commandConfig, section: configSectionSettings},
 		{args: []string{"--list", "one", "two"}, wantErr: true},
 		{args: []string{"--upload", "--list"}, wantErr: true},
 		{args: []string{"--upload", "app", "--merge"}, wantErr: true},
 		{args: []string{"--list", "app", "--merge"}, wantErr: true},
 		{args: []string{"--yes"}, wantErr: true},
 		{args: []string{"--unknown"}, wantErr: true},
+		{args: []string{"--config"}, wantErr: true},
+		{args: []string{"--config="}, wantErr: true},
+		{args: []string{"--config=other"}, wantErr: true},
+		{args: []string{"--config", "settings"}, wantErr: true},
 	}
 	for _, test := range tests {
 		got, err := parseOptions(test.args)
@@ -963,9 +1294,69 @@ func TestParseOptions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseOptions(%v) error = %v", test.args, err)
 		}
-		if got.command != test.command || got.profile != test.profile || got.yes != test.yes || got.merge != test.merge {
+		if got.command != test.command || got.configSection != test.section ||
+			got.profile != test.profile || got.yes != test.yes || got.merge != test.merge {
 			t.Fatalf("parseOptions(%v) = %+v", test.args, got)
 		}
+	}
+}
+
+func TestConfigCommandRejectsBareAndUnknownSections(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{
+		{"--config"},
+		{"--config=unknown"},
+		{"--config", "settings"},
+	} {
+		configPath := filepath.Join(t.TempDir(), "config", "cnb-sync-conf.conf")
+		var out, errOut bytes.Buffer
+		application := New("test", strings.NewReader(""), &out, &errOut, true)
+		application.ConfigPath = configPath
+		if code := application.Run(args); code != 2 {
+			t.Fatalf("Run(%v) code = %d, want 2", args, code)
+		}
+		if !strings.Contains(errOut.String(), "--config=profiles") ||
+			!strings.Contains(errOut.String(), "--config=settings") {
+			t.Fatalf("Run(%v) error = %q", args, errOut.String())
+		}
+		if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Run(%v) touched config path: %v", args, err)
+		}
+	}
+}
+
+func TestConfigCommandsDoNotOverwriteInvalidConfig(t *testing.T) {
+	t.Parallel()
+	for _, section := range []string{configSectionProfiles, configSectionSettings} {
+		section := section
+		t.Run(section, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			configDir := filepath.Join(base, "config")
+			mustAppMkdir(t, configDir, 0o700)
+			configPath := filepath.Join(configDir, "cnb-sync-conf.conf")
+			original := []byte("language: [invalid\n")
+			if err := os.WriteFile(configPath, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var out, errOut bytes.Buffer
+			application := New("test", strings.NewReader(""), &out, &errOut, true)
+			application.ConfigPath = configPath
+			if code := application.Run([]string{"--config=" + section}); code != 1 {
+				t.Fatalf("config code = %d, stderr = %q", code, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "parse config") {
+				t.Fatalf("config error = %q", errOut.String())
+			}
+			after, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, original) {
+				t.Fatalf("invalid config was overwritten\nbefore: %q\nafter:  %q", original, after)
+			}
+		})
 	}
 }
 
@@ -1124,112 +1515,143 @@ func TestNonInteractiveProfileSelectionRequiresArgument(t *testing.T) {
 
 func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 	t.Parallel()
-	base := t.TempDir()
-	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
-	input := strings.Join([]string{
-		"",
-		"http://example.com/dav/",
-		"user",
-		"webdav-pass",
-		"",
-		"",
-		"",
-		"",
-		filepath.Join(base, "work"),
-		"",
-		"",
-		"",
-		"archive-pass",
-		"1",
-		"app",
-		filepath.Join(base, "source"),
-		"",
-		"",
-		"",
-		"",
-		"",
-		"",
-		"4",
-	}, "\n")
-	var out, errOut bytes.Buffer
-	application := New("test", strings.NewReader(input), &out, &errOut, true)
-	application.ConfigPath = configPath
-	if code := application.Run([]string{"--config"}); code != 0 {
-		t.Fatalf("config code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
-	}
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.WebDAV.BaseURL != "http://example.com/dav" {
-		t.Fatalf("BaseURL = %q", cfg.WebDAV.BaseURL)
-	}
-	if cfg.WebDAV.Username != "user" || cfg.WebDAV.Auth != config.AuthBasic {
-		t.Fatalf("WebDAV = %+v", cfg.WebDAV)
-	}
-	if cfg.Archive.Password != "archive-pass" {
-		t.Fatalf("archive password was not persisted")
-	}
-	if cfg.Upload.PartSizeMiB != 256 || cfg.Upload.Concurrency != 4 || cfg.Upload.Retries != 3 {
-		t.Fatalf("upload defaults were not persisted: %+v", cfg.Upload)
-	}
-	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "app" || cfg.Profiles[0].RemoteDir != "/app" {
-		t.Fatalf("profiles = %+v", cfg.Profiles)
-	}
-	if !reflect.DeepEqual(cfg.Profiles[0].SourceDirs, []string{filepath.Join(base, "source")}) {
-		t.Fatalf("source dirs = %#v", cfg.Profiles[0].SourceDirs)
-	}
-	if cfg.Profiles[0].RestoreMode != config.RestoreAsk {
-		t.Fatalf("profile restore mode = %q, want ask", cfg.Profiles[0].RestoreMode)
-	}
-	dirInfo, err := os.Stat(filepath.Dir(configPath))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("config directory mode = %o", dirInfo.Mode().Perm())
-	}
-	fileInfo, err := os.Stat(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fileInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("config file mode = %o", fileInfo.Mode().Perm())
+	for _, section := range []string{configSectionProfiles, configSectionSettings} {
+		section := section
+		t.Run(section, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+			input := strings.Join([]string{
+				"",
+				"http://example.com/dav/",
+				"user",
+				"webdav-pass",
+				"",
+				"",
+				"",
+				"",
+				filepath.Join(base, "work"),
+				"",
+				"",
+				"",
+				"archive-pass",
+				"1",
+				"app",
+				filepath.Join(base, "source"),
+				"",
+				"",
+				"",
+				"",
+				"",
+				"4",
+			}, "\n")
+			var out, errOut bytes.Buffer
+			application := New("test", strings.NewReader(input), &out, &errOut, true)
+			application.ConfigPath = configPath
+			if code := application.Run([]string{"--config=" + section}); code != 0 {
+				t.Fatalf("config code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
+			}
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.WebDAV.BaseURL != "http://example.com/dav" {
+				t.Fatalf("BaseURL = %q", cfg.WebDAV.BaseURL)
+			}
+			if cfg.WebDAV.Username != "user" || cfg.WebDAV.Auth != config.AuthBasic {
+				t.Fatalf("WebDAV = %+v", cfg.WebDAV)
+			}
+			if cfg.Archive.Password != "archive-pass" {
+				t.Fatalf("archive password was not persisted")
+			}
+			if cfg.Upload.PartSizeMiB != 256 || cfg.Upload.Concurrency != 4 || cfg.Upload.Retries != 3 {
+				t.Fatalf("upload defaults were not persisted: %+v", cfg.Upload)
+			}
+			if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "app" || cfg.Profiles[0].RemoteDir != "/app" {
+				t.Fatalf("profiles = %+v", cfg.Profiles)
+			}
+			if !reflect.DeepEqual(cfg.Profiles[0].SourceDirs, []string{filepath.Join(base, "source")}) {
+				t.Fatalf("source dirs = %#v", cfg.Profiles[0].SourceDirs)
+			}
+			if cfg.Profiles[0].RestoreMode != config.RestoreAsk {
+				t.Fatalf("profile restore mode = %q, want ask", cfg.Profiles[0].RestoreMode)
+			}
+			dirInfo, err := os.Stat(filepath.Dir(configPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dirInfo.Mode().Perm() != 0o700 {
+				t.Fatalf("config directory mode = %o", dirInfo.Mode().Perm())
+			}
+			fileInfo, err := os.Stat(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fileInfo.Mode().Perm() != 0o600 {
+				t.Fatalf("config file mode = %o", fileInfo.Mode().Perm())
+			}
+		})
 	}
 }
 
 func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name          string
-		current       config.Profile
-		input         string
-		wantDirs      []string
-		wantRestore   string
-		wantMultipart bool
+		name               string
+		current            config.Profile
+		input              string
+		wantDirs           []string
+		wantRestore        string
+		wantMultipart      bool
+		wantRestoreDefault string
 	}{
 		{
-			name:        "new profile asks by default",
-			input:       "app\n/srv/app\n/etc/app\n\n\n\n\n1\n\n",
-			wantDirs:    []string{"/srv/app", "/etc/app"},
-			wantRestore: config.RestoreAsk,
+			name:               "new profile asks by default",
+			input:              "app\n/srv/app\n/etc/app\n\n\n\n\n\n",
+			wantDirs:           []string{"/srv/app", "/etc/app"},
+			wantRestore:        config.RestoreAsk,
+			wantRestoreDefault: "3",
 		},
 		{
-			name:          "new profile stores direct mode choice",
-			input:         "app\n/srv/app\n\n\n\ny\n2\nn\n",
-			wantDirs:      []string{"/srv/app"},
-			wantRestore:   config.RestoreMerge,
-			wantMultipart: true,
+			name:               "new profile stores merge choice",
+			input:              "app\n/srv/app\n\n\n\ny\n2\n",
+			wantDirs:           []string{"/srv/app"},
+			wantRestore:        config.RestoreMerge,
+			wantMultipart:      true,
+			wantRestoreDefault: "3",
 		},
 		{
-			name: "editing keeps source list",
+			name: "editing replace profile defaults to replace",
 			current: config.Profile{
 				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
-				RestoreMode: config.RestoreMerge, RemoteDir: "/app", Password: "secret",
+				RestoreMode: config.RestoreReplace, RemoteDir: "/app", Password: "secret",
 			},
-			input:       "\n\n\n\n\n\nn\n",
-			wantDirs:    []string{"/srv/app", "/etc/app"},
-			wantRestore: config.RestoreMerge,
+			input:              "\n\n\n\n\n\n",
+			wantDirs:           []string{"/srv/app", "/etc/app"},
+			wantRestore:        config.RestoreReplace,
+			wantRestoreDefault: "1",
+		},
+		{
+			name: "editing merge profile defaults to merge",
+			current: config.Profile{
+				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
+				RestoreMode: config.RestoreMerge, RemoteDir: "/app",
+			},
+			input:              "\n\n\n\n\n\n",
+			wantDirs:           []string{"/srv/app", "/etc/app"},
+			wantRestore:        config.RestoreMerge,
+			wantRestoreDefault: "2",
+		},
+		{
+			name: "editing ask profile defaults to ask",
+			current: config.Profile{
+				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
+				RestoreMode: config.RestoreAsk, RemoteDir: "/app",
+			},
+			input:              "\n\n\n\n\n\n",
+			wantDirs:           []string{"/srv/app", "/etc/app"},
+			wantRestore:        config.RestoreAsk,
+			wantRestoreDefault: "3",
 		},
 	}
 	for _, test := range tests {
@@ -1238,7 +1660,7 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 			var out, errOut bytes.Buffer
 			ui := newTerminal(strings.NewReader(test.input), &out, &errOut, true)
 			application := &App{terminal: ui}
-			profile, err := application.promptProfile(config.LanguageEnglish, test.current)
+			profile, err := application.promptProfile(config.LanguageChinese, test.current)
 			if err != nil {
 				t.Fatalf("promptProfile() error = %v\noutput = %q\nstderr = %q", err, out.String(), errOut.String())
 			}
@@ -1250,6 +1672,15 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 			}
 			if profile.MultipartUpload != test.wantMultipart {
 				t.Fatalf("MultipartUpload = %v, want %v", profile.MultipartUpload, test.wantMultipart)
+			}
+			if !strings.Contains(out.String(), "该备份项恢复方式：1. 完整替换  2. 合并覆盖  3. 每次询问") {
+				t.Fatalf("restore mode choices = %q", out.String())
+			}
+			if !strings.Contains(out.String(), "恢复方式 ["+test.wantRestoreDefault+"]:") {
+				t.Fatalf("restore mode default = %q", out.String())
+			}
+			if strings.Contains(out.String(), "是否每次询问恢复模式") {
+				t.Fatalf("standalone restore mode question is still present: %q", out.String())
 			}
 		})
 	}

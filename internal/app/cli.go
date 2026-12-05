@@ -15,13 +15,17 @@ const (
 	commandConfig   = "config"
 	commandHelp     = "help"
 	commandVersion  = "version"
+
+	configSectionProfiles = "profiles"
+	configSectionSettings = "settings"
 )
 
 type options struct {
-	command string
-	profile string
-	yes     bool
-	merge   bool
+	command       string
+	configSection string
+	profile       string
+	yes           bool
+	merge         bool
 }
 
 func parseOptions(args []string) (options, error) {
@@ -42,9 +46,16 @@ func parseOptions(args []string) (options, error) {
 				return options{}, err
 			}
 		case arg == "--config":
+			return options{}, errors.New("--config requires a section: use --config=profiles or --config=settings")
+		case strings.HasPrefix(arg, "--config="):
+			section, _ := strings.CutPrefix(arg, "--config=")
+			if section != configSectionProfiles && section != configSectionSettings {
+				return options{}, fmt.Errorf("unknown --config section %q: use --config=profiles or --config=settings", section)
+			}
 			if err := setCommand(&result, &commandSeen, commandConfig); err != nil {
 				return options{}, err
 			}
+			result.configSection = section
 		case arg == "--upload" || strings.HasPrefix(arg, "--upload="):
 			if err := setCommand(&result, &commandSeen, commandUpload); err != nil {
 				return options{}, err

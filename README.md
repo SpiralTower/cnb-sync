@@ -10,7 +10,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/SpiralTower/cnb-sync/main/in
 
 ## 配置
 
-首次运行 `cnb-sync --config` 会写入 `/root/.cnb-sync/cnb-sync-conf.conf`。
+首次运行 `cnb-sync --config=<profiles|settings>` 会写入 `/root/.cnb-sync/cnb-sync-conf.conf`。
 
 ```yaml
 language: zh-CN
@@ -66,7 +66,8 @@ cnb-sync --upload [profile] [--yes]
 cnb-sync --resume [profile]
 cnb-sync --list [profile]
 cnb-sync --download [profile] [--merge] [--yes]
-cnb-sync --config
+cnb-sync --config=profiles
+cnb-sync --config=settings
 cnb-sync --help
 cnb-sync --version
 ```

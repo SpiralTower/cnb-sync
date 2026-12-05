@@ -398,17 +398,17 @@ func (c Config) ValidateForExecution(profile Profile) error {
 		return err
 	}
 	if profile.EncryptionPassword(c) == "" {
-		return errors.New("archive password is required; run cnb-sync --config")
+		return errors.New("archive password is required; run cnb-sync --config=settings")
 	}
 	return nil
 }
 
 func (c Config) ValidateForRemote() error {
 	if c.WebDAV.BaseURL == "" {
-		return errors.New("webdav.base_url is required; run cnb-sync --config")
+		return errors.New("webdav.base_url is required; run cnb-sync --config=settings")
 	}
 	if c.WebDAV.Username == "" {
-		return errors.New("webdav.username is required; run cnb-sync --config")
+		return errors.New("webdav.username is required; run cnb-sync --config=settings")
 	}
 	return nil
 }

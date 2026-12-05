@@ -60,7 +60,7 @@ func (a *App) Run(args []string) int {
 		fmt.Fprintf(a.Out, "cnb-sync %s\n", a.Version)
 		return 0
 	case commandConfig:
-		return a.runConfig()
+		return a.runConfig(opts.configSection)
 	case commandMenu:
 		return a.runMenu()
 	default:
@@ -105,10 +105,9 @@ func (a *App) runMenu() int {
 			return a.commandFailure(language, err)
 		}
 		if !follow {
-			if code := a.configure(&cfg); code != 0 {
+			if code := a.initializeConfiguration(&cfg); code != 0 {
 				return code
 			}
-			cfg, loadErr = config.Load(a.ConfigPath)
 		}
 	} else {
 		language := config.LanguageChinese
@@ -129,7 +128,7 @@ func (a *App) runMenu() int {
 			return a.configFailure(language, loadErr)
 		}
 		defaults.Language = language
-		if code := a.configure(&defaults); code != 0 {
+		if code := a.initializeConfiguration(&defaults); code != 0 {
 			return code
 		}
 		cfg, loadErr = config.Load(a.ConfigPath)
@@ -141,9 +140,9 @@ func (a *App) runMenu() int {
 
 	for {
 		a.terminal.printf(language,
-			"\n1. 上传备份\n2. 列出归档\n3. 下载恢复\n4. 更新配置\n5. 切换语言\n6. 继续未完成的分片上传\n0. 退出\n",
-			"\n1. Upload backup\n2. List archives\n3. Download and restore\n4. Update configuration\n5. Switch language\n6. Resume an unfinished multipart upload\n0. Exit\n")
-		choice, err := a.terminal.chooseRange(language, "请选择操作", "Select an operation", 0, 6, 0)
+			"\n1. 上传备份\n2. 列出归档\n3. 下载恢复\n4. 编辑备份项\n5. 更新配置\n6. 切换语言\n7. 继续未完成的分片上传\n0. 退出\n",
+			"\n1. Upload backup\n2. List archives\n3. Download and restore\n4. Edit profiles\n5. Update settings\n6. Switch language\n7. Resume an unfinished multipart upload\n0. Exit\n")
+		choice, err := a.terminal.chooseRange(language, "请选择操作", "Select an operation", 0, 7, 0)
 		if err != nil {
 			return a.commandFailure(language, err)
 		}
@@ -176,23 +175,21 @@ func (a *App) runMenu() int {
 			cfg = reloaded
 			cfg.Language = language
 		case 4:
-			if code := a.configure(&cfg); code != 0 {
+			if code := a.configureProfiles(&cfg); code != 0 {
 				return code
 			}
-			reloaded, err := config.Load(a.ConfigPath)
-			if err != nil {
-				return a.configFailure(language, err)
-			}
-			language = reloaded.Language
-			cfg = reloaded
 		case 5:
+			if code := a.configureSettings(&cfg); code != 0 {
+				return code
+			}
+		case 6:
 			chosen, err := a.switchLanguage(&cfg)
 			if err != nil {
 				a.commandFailure(language, err)
 				continue
 			}
 			language = chosen
-		case 6:
+		case 7:
 			profile, err := a.selectProfile(cfg, "")
 			if err != nil {
 				a.commandFailure(language, err)
