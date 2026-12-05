@@ -2,7 +2,9 @@ package app
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -122,6 +124,267 @@ func TestExplicitCommandsEndToEnd(t *testing.T) {
 	code, _, errOutput = run("--upload", "app", "--yes")
 	if code == 0 || !strings.Contains(errOutput, "does not overwrite") {
 		t.Fatalf("conflict code = %d, stderr = %q", code, errOutput)
+	}
+}
+
+func TestMultipartUploadListDownloadAndRestore(t *testing.T) {
+	server := newAppDAV(t)
+	defer server.Close()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	content := make([]byte, 1536*1024)
+	if _, err := rand.Read(content); err != nil {
+		t.Fatal(err)
+	}
+	writeAppFile(t, filepath.Join(source, "large.bin"), content, 0o640)
+
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    server.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-secret"
+	cfg.Upload = config.UploadConfig{PartSizeMiB: 1, Concurrency: 4, Retries: 0}
+	cfg.Profiles = []config.Profile{{
+		Name: "app", SourceDirs: []string{source}, RemoteDir: "/app", MultipartUpload: true,
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	fixedNow := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		application := New("test", strings.NewReader(""), &out, &errOut, false)
+		application.ConfigPath = configPath
+		application.Now = func() time.Time { return fixedNow }
+		code := application.Run(args)
+		return code, out.String(), errOut.String()
+	}
+
+	code, output, errOutput := run("--upload", "app", "--yes")
+	if code != 0 {
+		t.Fatalf("upload code = %d, stderr = %q", code, errOutput)
+	}
+	if !strings.Contains(output, "Upload complete") {
+		t.Fatalf("upload output = %q", output)
+	}
+	name := "app_20261205T120000Z.tar.gz.age"
+	category := "/dav/backup/app/"
+	manifestPath := category + name + ".manifest.json"
+	server.mu.Lock()
+	manifestData, ok := server.files[manifestPath]
+	server.mu.Unlock()
+	if !ok {
+		t.Fatalf("remote files do not contain %s", manifestPath)
+	}
+	var manifest struct {
+		SetID string `json:"set_id"`
+		Parts []struct {
+			Name string `json:"name"`
+		} `json:"parts"`
+	}
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Parts) < 2 {
+		t.Fatalf("archive produced %d parts, want multiple parts", len(manifest.Parts))
+	}
+	if server.hasFile(category + name) {
+		t.Fatal("multipart upload also published a legacy single-file archive")
+	}
+
+	code, output, errOutput = run("--list", "app")
+	if code != 0 || !strings.Contains(output, name) {
+		t.Fatalf("list code = %d, stderr = %q, output = %q", code, errOutput, output)
+	}
+
+	writeAppFile(t, filepath.Join(source, "large.bin"), []byte("modified"), 0o600)
+	writeAppFile(t, filepath.Join(source, "keep.txt"), []byte("keep"), 0o600)
+	before := snapshotTree(t, source)
+	partPath := fmt.Sprintf("%s%s.parts/%s/%s", category, name, manifest.SetID, manifest.Parts[0].Name)
+	server.mu.Lock()
+	corruptPart := append([]byte(nil), server.files[partPath]...)
+	originalPart := append([]byte(nil), corruptPart...)
+	corruptPart[0] ^= 0xff
+	server.files[partPath] = corruptPart
+	server.mu.Unlock()
+
+	code, _, errOutput = run("--download", "app", "--yes")
+	if code == 0 || !strings.Contains(errOutput, "sha256") {
+		t.Fatalf("corrupt download code = %d, stderr = %q", code, errOutput)
+	}
+	if after := snapshotTree(t, source); !reflect.DeepEqual(before, after) {
+		t.Fatalf("failed multipart download modified the restore target\nbefore: %#v\nafter:  %#v", before, after)
+	}
+
+	server.mu.Lock()
+	server.files[partPath] = originalPart
+	server.mu.Unlock()
+	missingPath := fmt.Sprintf("%s%s.parts/%s/%s", category, name, manifest.SetID, manifest.Parts[1].Name)
+	server.mu.Lock()
+	missingPart := append([]byte(nil), server.files[missingPath]...)
+	delete(server.files, missingPath)
+	server.mu.Unlock()
+	code, _, errOutput = run("--download", "app", "--yes")
+	if code == 0 || !strings.Contains(errOutput, "part") {
+		t.Fatalf("missing-part download code = %d, stderr = %q", code, errOutput)
+	}
+	if after := snapshotTree(t, source); !reflect.DeepEqual(before, after) {
+		t.Fatalf("failed missing-part download modified the restore target\nbefore: %#v\nafter:  %#v", before, after)
+	}
+	server.mu.Lock()
+	server.files[missingPath] = missingPart
+	server.mu.Unlock()
+
+	code, output, errOutput = run("--download", "app", "--yes")
+	if code != 0 {
+		t.Fatalf("download code = %d, stderr = %q", code, errOutput)
+	}
+	if !strings.Contains(output, "Restore complete") {
+		t.Fatalf("download output = %q", output)
+	}
+	readAppFileEqual(t, filepath.Join(source, "large.bin"), content)
+	if _, err := os.Stat(filepath.Join(source, "keep.txt")); !os.IsNotExist(err) {
+		t.Fatalf("replace restore kept extra file: %v", err)
+	}
+}
+
+func TestMultipartDownloadHonorsConfiguredRetries(t *testing.T) {
+	server := newAppDAV(t)
+	defer server.Close()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	content := make([]byte, 1536*1024)
+	if _, err := rand.Read(content); err != nil {
+		t.Fatal(err)
+	}
+	writeAppFile(t, filepath.Join(source, "large.bin"), content, 0o640)
+
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    server.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-secret"
+	cfg.Upload = config.UploadConfig{PartSizeMiB: 1, Concurrency: 2, Retries: 0}
+	cfg.Profiles = []config.Profile{{
+		Name: "app", SourceDirs: []string{source}, RemoteDir: "/app", MultipartUpload: true,
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	fixedNow := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		application := New("test", strings.NewReader(""), &out, &errOut, false)
+		application.ConfigPath = configPath
+		application.Now = func() time.Time { return fixedNow }
+		code := application.Run(args)
+		return code, out.String(), errOut.String()
+	}
+
+	if code, _, errOutput := run("--upload", "app", "--yes"); code != 0 {
+		t.Fatalf("upload code = %d, stderr = %q", code, errOutput)
+	}
+	server.failDownload("part-000000", 1)
+	code, _, errOutput := run("--download", "app", "--yes")
+	if code == 0 || !strings.Contains(errOutput, "part-000000") {
+		t.Fatalf("download code = %d, stderr = %q; retries: 0 should not retry", code, errOutput)
+	}
+}
+
+func TestResumeCommandCompletesFailedMultipartUpload(t *testing.T) {
+	server := newAppDAV(t)
+	defer server.Close()
+	base := t.TempDir()
+	source := filepath.Join(base, "source", "app")
+	mustAppMkdir(t, source, 0o755)
+	content := make([]byte, 1536*1024)
+	if _, err := rand.Read(content); err != nil {
+		t.Fatal(err)
+	}
+	writeAppFile(t, filepath.Join(source, "large.bin"), content, 0o640)
+
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    server.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-secret"
+	cfg.Upload = config.UploadConfig{PartSizeMiB: 1, Concurrency: 4, Retries: 0}
+	cfg.Profiles = []config.Profile{{
+		Name: "app", SourceDirs: []string{source}, RemoteDir: "/app", MultipartUpload: true,
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	server.failPart("part-000001", 1)
+
+	fixedNow := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	run := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		application := New("test", strings.NewReader(""), &out, &errOut, false)
+		application.ConfigPath = configPath
+		application.Now = func() time.Time { return fixedNow }
+		code := application.Run(args)
+		return code, out.String(), errOut.String()
+	}
+	code, _, errOutput := run("--upload", "app", "--yes")
+	if code == 0 {
+		t.Fatal("upload unexpectedly succeeded after an injected part failure")
+	}
+	name := "app_20261205T120000Z.tar.gz.age"
+	localPath := filepath.Join(cfg.Storage.TempDir, name)
+	if _, err := os.Stat(localPath); err != nil {
+		t.Fatalf("failed upload removed the local archive: %v", err)
+	}
+	if server.hasFile("/dav/backup/app/" + name + ".manifest.json") {
+		t.Fatal("failed upload published the final manifest")
+	}
+	if !server.hasFile("/dav/backup/app/" + name + ".upload.json") {
+		t.Fatal("failed upload did not retain the staging manifest")
+	}
+
+	code, output, errOutput := run("--resume", "app")
+	if code != 0 {
+		t.Fatalf("resume code = %d, stderr = %q", code, errOutput)
+	}
+	if !strings.Contains(output, "Selected local archive: "+localPath) ||
+		!strings.Contains(output, "Resume complete") {
+		t.Fatalf("resume output = %q", output)
+	}
+	if !server.hasFile("/dav/backup/app/" + name + ".manifest.json") {
+		t.Fatal("resume did not publish the final manifest")
+	}
+
+	code, output, errOutput = run("--resume", "app")
+	if code != 0 || !strings.Contains(output, "already complete") {
+		t.Fatalf("completed resume code = %d, stderr = %q, output = %q", code, errOutput, output)
 	}
 }
 
@@ -548,6 +811,9 @@ func TestExplicitHelpUsesConfiguredLanguage(t *testing.T) {
 	if !strings.Contains(out.String(), "--merge") {
 		t.Fatalf("help output does not document --merge: %q", out.String())
 	}
+	if !strings.Contains(out.String(), "--resume") {
+		t.Fatalf("help output does not document --resume: %q", out.String())
+	}
 }
 
 func TestParseOptions(t *testing.T) {
@@ -564,6 +830,8 @@ func TestParseOptions(t *testing.T) {
 		{args: []string{"--upload", "app", "--yes"}, command: commandUpload, profile: "app", yes: true},
 		{args: []string{"--download=app"}, command: commandDownload, profile: "app"},
 		{args: []string{"--download", "app", "--merge"}, command: commandDownload, profile: "app", merge: true},
+		{args: []string{"--resume", "app"}, command: commandResume, profile: "app"},
+		{args: []string{"--resume=app"}, command: commandResume, profile: "app"},
 		{args: []string{"--list", "one", "two"}, wantErr: true},
 		{args: []string{"--upload", "--list"}, wantErr: true},
 		{args: []string{"--upload", "app", "--merge"}, wantErr: true},
@@ -598,6 +866,26 @@ func TestChooseUsesDefaultForLatestArchive(t *testing.T) {
 	}
 	if choice != 1 {
 		t.Fatalf("default choice = %d, want latest archive at index 1", choice)
+	}
+}
+
+func TestLatestLocalArchiveSelectsNewestMatchingProfile(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	for _, name := range []string{
+		"app_20261203T080910Z.tar.gz.age",
+		"app_20261205T120000Z.tar.gz.age",
+		"other_20261206T120000Z.tar.gz.age",
+		"notes.txt",
+	} {
+		writeAppFile(t, filepath.Join(directory, name), []byte(name), 0o600)
+	}
+	name, selected, err := latestLocalArchive(directory, "app", config.LanguageEnglish)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "app_20261205T120000Z.tar.gz.age" || selected != filepath.Join(directory, name) {
+		t.Fatalf("selected archive = %q, %q", name, selected)
 	}
 }
 
@@ -735,10 +1023,14 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 		"",
 		"",
 		filepath.Join(base, "work"),
+		"",
+		"",
+		"",
 		"archive-pass",
 		"1",
 		"app",
 		filepath.Join(base, "source"),
+		"",
 		"",
 		"",
 		"",
@@ -764,6 +1056,9 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 	}
 	if cfg.Archive.Password != "archive-pass" {
 		t.Fatalf("archive password was not persisted")
+	}
+	if cfg.Upload.PartSizeMiB != 256 || cfg.Upload.Concurrency != 4 || cfg.Upload.Retries != 3 {
+		t.Fatalf("upload defaults were not persisted: %+v", cfg.Upload)
 	}
 	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "app" || cfg.Profiles[0].RemoteDir != "/app" {
 		t.Fatalf("profiles = %+v", cfg.Profiles)
@@ -793,23 +1088,25 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name        string
-		current     config.Profile
-		input       string
-		wantDirs    []string
-		wantRestore string
+		name          string
+		current       config.Profile
+		input         string
+		wantDirs      []string
+		wantRestore   string
+		wantMultipart bool
 	}{
 		{
 			name:        "new profile asks by default",
-			input:       "app\n/srv/app\n/etc/app\n\n\n\n1\n\n",
+			input:       "app\n/srv/app\n/etc/app\n\n\n\n\n1\n\n",
 			wantDirs:    []string{"/srv/app", "/etc/app"},
 			wantRestore: config.RestoreAsk,
 		},
 		{
-			name:        "new profile stores direct mode choice",
-			input:       "app\n/srv/app\n\n\n\n2\nn\n",
-			wantDirs:    []string{"/srv/app"},
-			wantRestore: config.RestoreMerge,
+			name:          "new profile stores direct mode choice",
+			input:         "app\n/srv/app\n\n\n\ny\n2\nn\n",
+			wantDirs:      []string{"/srv/app"},
+			wantRestore:   config.RestoreMerge,
+			wantMultipart: true,
 		},
 		{
 			name: "editing keeps source list",
@@ -817,7 +1114,7 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
 				RestoreMode: config.RestoreMerge, RemoteDir: "/app", Password: "secret",
 			},
-			input:       "\n\n\n\n\nn\n",
+			input:       "\n\n\n\n\n\nn\n",
 			wantDirs:    []string{"/srv/app", "/etc/app"},
 			wantRestore: config.RestoreMerge,
 		},
@@ -838,22 +1135,29 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 			if profile.RestoreMode != test.wantRestore {
 				t.Fatalf("RestoreMode = %q, want %q", profile.RestoreMode, test.wantRestore)
 			}
+			if profile.MultipartUpload != test.wantMultipart {
+				t.Fatalf("MultipartUpload = %v, want %v", profile.MultipartUpload, test.wantMultipart)
+			}
 		})
 	}
 }
 
 type appDAV struct {
-	server *httptest.Server
-	mu     sync.Mutex
-	files  map[string][]byte
-	dirs   map[string]struct{}
+	server        *httptest.Server
+	mu            sync.Mutex
+	files         map[string][]byte
+	dirs          map[string]struct{}
+	failParts     map[string]int
+	failDownloads map[string]int
 }
 
 func newAppDAV(t *testing.T) *appDAV {
 	t.Helper()
 	dav := &appDAV{
-		files: make(map[string][]byte),
-		dirs:  map[string]struct{}{"/dav/": {}, "/dav/backup/": {}},
+		files:         make(map[string][]byte),
+		dirs:          map[string]struct{}{"/dav/": {}, "/dav/backup/": {}},
+		failParts:     make(map[string]int),
+		failDownloads: make(map[string]int),
 	}
 	dav.server = httptest.NewServer(http.HandlerFunc(dav.serveHTTP))
 	return dav
@@ -862,6 +1166,25 @@ func newAppDAV(t *testing.T) *appDAV {
 func (d *appDAV) Close() { d.server.Close() }
 func (d *appDAV) URL() string {
 	return d.server.URL + "/dav"
+}
+
+func (d *appDAV) hasFile(name string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.files[name]
+	return ok
+}
+
+func (d *appDAV) failPart(name string, failures int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.failParts[name] = failures
+}
+
+func (d *appDAV) failDownload(name string, failures int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.failDownloads[name] = failures
 }
 
 func (d *appDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -878,6 +1201,15 @@ func (d *appDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		d.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodPut:
+		d.mu.Lock()
+		base := filepath.Base(r.URL.Path)
+		if d.failParts[base] > 0 {
+			d.failParts[base]--
+			d.mu.Unlock()
+			http.Error(w, "injected part failure", http.StatusInternalServerError)
+			return
+		}
+		d.mu.Unlock()
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -889,6 +1221,13 @@ func (d *appDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodGet:
 		d.mu.Lock()
+		base := filepath.Base(r.URL.Path)
+		if d.failDownloads[base] > 0 {
+			d.failDownloads[base]--
+			d.mu.Unlock()
+			http.Error(w, "injected download failure", http.StatusInternalServerError)
+			return
+		}
 		data, found := d.files[r.URL.Path]
 		d.mu.Unlock()
 		if !found {

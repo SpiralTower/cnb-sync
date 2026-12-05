@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/SpiralTower/cnb-sync/internal/backup"
@@ -18,24 +19,24 @@ import (
 )
 
 type Client struct {
-	client *gowebdav.Client
-	root   string
+	client      *gowebdav.Client
+	config      config.WebDAVConfig
+	transport   *http.Transport
+	root        string
+	concurrency int
+	retries     int
 }
 
 type Archive struct {
-	Name     string
-	Category string
-	Time     time.Time
-	Size     int64
+	Name      string
+	Category  string
+	Time      time.Time
+	Size      int64
+	Multipart bool
+	manifest  *Manifest
 }
 
 func NewClient(cfg config.WebDAVConfig) (*Client, error) {
-	authorizer, err := newAuthorizer(cfg)
-	if err != nil {
-		return nil, err
-	}
-	client := gowebdav.NewAuthClient(cfg.BaseURL, authorizer)
-
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if cfg.InsecureSkipVerify {
@@ -51,8 +52,37 @@ func NewClient(cfg config.WebDAVConfig) (*Client, error) {
 		tlsConfig.RootCAs = pool
 	}
 	transport.TLSClientConfig = tlsConfig
+	client, err := newDAVClient(cfg, transport)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		client:      client,
+		config:      cfg,
+		transport:   transport,
+		root:        cfg.RemoteRoot,
+		concurrency: 4,
+		retries:     3,
+	}, nil
+}
+
+func (c *Client) ConfigureUpload(cfg config.UploadConfig) {
+	c.concurrency = cfg.Concurrency
+	c.retries = cfg.Retries
+}
+
+func newDAVClient(cfg config.WebDAVConfig, transport http.RoundTripper) (*gowebdav.Client, error) {
+	authorizer, err := newAuthorizer(cfg)
+	if err != nil {
+		return nil, err
+	}
+	client := gowebdav.NewAuthClient(cfg.BaseURL, authorizer)
 	client.SetTransport(transport)
-	return &Client{client: client, root: cfg.RemoteRoot}, nil
+	return client, nil
+}
+
+func (c *Client) workerClient() (*gowebdav.Client, error) {
+	return newDAVClient(c.config, c.transport)
 }
 
 func newAuthorizer(cfg config.WebDAVConfig) (gowebdav.Authorizer, error) {
@@ -74,7 +104,7 @@ func newAuthorizer(cfg config.WebDAVConfig) (gowebdav.Authorizer, error) {
 }
 
 func (c *Client) EnsureCategory(profile config.Profile) error {
-	if err := c.client.MkdirAll(c.categoryPath(profile), 0o755); err != nil {
+	if err := c.ensureDirectory(c.categoryPath(profile)); err != nil {
 		return fmt.Errorf("create remote category: %w", err)
 	}
 	return nil
@@ -88,21 +118,47 @@ func (c *Client) List(profile config.Profile) ([]Archive, error) {
 		}
 		return nil, fmt.Errorf("list remote archives: %w", err)
 	}
-	archives := make([]Archive, 0, len(files))
+	archivesByName := make(map[string]Archive, len(files))
 	for _, file := range files {
 		if file.IsDir() {
 			continue
 		}
-		at, valid := backup.ParseArchiveName(profile.Name, file.Name())
+		name := file.Name()
+		multipart := false
+		if logical, ok := strings.CutSuffix(name, manifestSuffix); ok {
+			name = logical
+			multipart = true
+		} else if strings.HasSuffix(name, stagingManifestSuffix) || strings.HasSuffix(name, ".part") {
+			continue
+		}
+		at, valid := backup.ParseArchiveName(profile.Name, name)
 		if !valid {
 			continue
 		}
-		archives = append(archives, Archive{
-			Name:     file.Name(),
-			Category: profile.Name,
-			Time:     at,
-			Size:     file.Size(),
-		})
+		archive := Archive{
+			Name:      name,
+			Category:  profile.Name,
+			Time:      at,
+			Size:      file.Size(),
+			Multipart: multipart,
+		}
+		if multipart {
+			manifest, err := c.readManifest(profile, name)
+			if err != nil {
+				return nil, err
+			}
+			archive.Size = manifest.TotalSize
+			archive.manifest = manifest
+		}
+		previous, exists := archivesByName[name]
+		if exists && previous.Multipart && !multipart {
+			continue
+		}
+		archivesByName[name] = archive
+	}
+	archives := make([]Archive, 0, len(archivesByName))
+	for _, archive := range archivesByName {
+		archives = append(archives, archive)
 	}
 	sort.Slice(archives, func(i, j int) bool {
 		if archives[i].Time.Equal(archives[j].Time) {
@@ -114,17 +170,22 @@ func (c *Client) List(profile config.Profile) ([]Archive, error) {
 }
 
 func (c *Client) Exists(profile config.Profile, name string) (bool, error) {
-	_, err := c.client.Stat(c.filePath(profile, name))
-	if err == nil {
-		return true, nil
+	legacy, err := c.pathExists(c.filePath(profile, name))
+	if err != nil {
+		return false, fmt.Errorf("inspect remote archive: %w", err)
 	}
-	if gowebdav.IsErrNotFound(err) {
-		return false, nil
+	manifest, err := c.pathExists(c.manifestPath(profile, name))
+	if err != nil {
+		return false, fmt.Errorf("inspect remote archive manifest: %w", err)
 	}
-	return false, fmt.Errorf("inspect remote archive: %w", err)
+	return legacy || manifest, nil
 }
 
 func (c *Client) Upload(profile config.Profile, name, localPath string, overwrite bool, reporter *progress.Reporter) error {
+	oldManifest, _, err := c.previousArchive(profile, name)
+	if err != nil {
+		return err
+	}
 	if err := c.EnsureCategory(profile); err != nil {
 		return err
 	}
@@ -144,7 +205,7 @@ func (c *Client) Upload(profile config.Profile, name, localPath string, overwrit
 	if reporter != nil {
 		source = reporter.Reader(source)
 	}
-	if err := c.client.WriteStreamWithLength(partPath, source, info.Size(), 0o600); err != nil {
+	if err := c.put(partPath, source, info.Size()); err != nil {
 		_ = c.client.Remove(partPath)
 		return fmt.Errorf("upload encrypted archive: %w", err)
 	}
@@ -152,11 +213,39 @@ func (c *Client) Upload(profile config.Profile, name, localPath string, overwrit
 		_ = c.client.Remove(partPath)
 		return fmt.Errorf("publish remote archive: %w", err)
 	}
+	if oldManifest != nil {
+		_ = c.client.Remove(c.manifestPath(profile, name))
+		_ = c.client.RemoveAll(c.partsPath(profile, name, oldManifest.SetID))
+	}
 	return nil
 }
 
-func (c *Client) Download(profile config.Profile, name, destination string, size int64, reporter *progress.Reporter) error {
-	stream, err := c.client.ReadStream(c.filePath(profile, name))
+func (c *Client) put(remotePath string, source io.Reader, size int64) error {
+	worker, err := c.newUploadWorker()
+	if err != nil {
+		return err
+	}
+	if c.config.Auth == config.AuthDigest {
+		if err := worker.Prepare(remotePath); err != nil {
+			return err
+		}
+	}
+	return worker.Put(remotePath, source, size)
+}
+
+func (c *Client) Download(profile config.Profile, archive Archive, destination string, reporter *progress.Reporter) error {
+	if archive.Multipart {
+		if archive.manifest == nil {
+			manifest, err := c.readManifest(profile, archive.Name)
+			if err != nil {
+				return err
+			}
+			archive.manifest = manifest
+			archive.Size = manifest.TotalSize
+		}
+		return c.downloadMultipart(profile, archive, destination, reporter)
+	}
+	stream, err := c.client.ReadStream(c.filePath(profile, archive.Name))
 	if err != nil {
 		return fmt.Errorf("download encrypted archive: %w", err)
 	}
@@ -189,6 +278,89 @@ func (c *Client) categoryPath(profile config.Profile) string {
 
 func (c *Client) filePath(profile config.Profile, name string) string {
 	return path.Join(c.categoryPath(profile), name)
+}
+
+func (c *Client) manifestPath(profile config.Profile, name string) string {
+	return c.filePath(profile, name+manifestSuffix)
+}
+
+func (c *Client) stagingManifestPath(profile config.Profile, name string) string {
+	return c.filePath(profile, name+stagingManifestSuffix)
+}
+
+func (c *Client) partsPath(profile config.Profile, name, setID string) string {
+	return c.filePath(profile, name+partsSuffix+"/"+setID)
+}
+
+func (c *Client) pathExists(name string) (bool, error) {
+	_, err := c.client.Stat(name)
+	if err == nil {
+		return true, nil
+	}
+	if gowebdav.IsErrNotFound(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (c *Client) ensureDirectory(name string) error {
+	info, err := c.client.Stat(name)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", name)
+		}
+		return nil
+	}
+	if !gowebdav.IsErrNotFound(err) {
+		return err
+	}
+	if err := c.client.MkdirAll(name, 0o755); err != nil {
+		if info, statErr := c.client.Stat(name); statErr == nil && info.IsDir() {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (c *Client) readManifest(profile config.Profile, archive string) (*Manifest, error) {
+	data, err := c.readSmallFile(c.manifestPath(profile, archive))
+	if err != nil {
+		return nil, fmt.Errorf("read manifest for %s: %w", archive, err)
+	}
+	manifest, err := parseManifest(data, profile.Name, archive)
+	if err != nil {
+		return nil, fmt.Errorf("validate manifest for %s: %w", archive, err)
+	}
+	return manifest, nil
+}
+
+func (c *Client) readStagingManifest(profile config.Profile, archive string) (*Manifest, error) {
+	data, err := c.readSmallFile(c.stagingManifestPath(profile, archive))
+	if err != nil {
+		return nil, fmt.Errorf("read staging manifest for %s: %w", archive, err)
+	}
+	manifest, err := parseManifest(data, profile.Name, archive)
+	if err != nil {
+		return nil, fmt.Errorf("validate staging manifest for %s: %w", archive, err)
+	}
+	return manifest, nil
+}
+
+func (c *Client) readSmallFile(name string) ([]byte, error) {
+	stream, err := c.client.ReadStream(name)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+	data, err := io.ReadAll(io.LimitReader(stream, maxManifestSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxManifestSize {
+		return nil, errors.New("manifest exceeds size limit")
+	}
+	return data, nil
 }
 
 type basicAuthenticator struct {

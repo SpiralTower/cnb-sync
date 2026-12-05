@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -119,6 +120,92 @@ func TestBinaryUploadListAndRestore(t *testing.T) {
 	readFileEqual(t, filepath.Join(source, "merge-only.txt"), []byte("keep"))
 	readFileEqual(t, filepath.Join(secondarySource, "settings.conf"), []byte("enabled=true\n"))
 	readFileEqual(t, filepath.Join(secondarySource, "merge-only.conf"), []byte("keep"))
+}
+
+func TestBinaryMultipartUploadListAndRestore(t *testing.T) {
+	base := t.TempDir()
+	projectRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(base, "cnb-sync")
+	configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+	build := exec.Command("go", "build", "-trimpath", "-ldflags=-X=main.configPath="+configPath, "-o", binary, "./cmd/cnb-sync")
+	build.Dir = projectRoot
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build binary: %v\n%s", err, output)
+	}
+
+	server := testutil.NewDAVServer()
+	defer server.Close()
+	source := filepath.Join(base, "source", "app")
+	mustMkdir(t, source, 0o750)
+	content := make([]byte, 1280*1024)
+	if _, err := rand.Read(content); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(source, "payload.bin"), content, 0o640)
+
+	cfg := config.Defaults()
+	cfg.Language = config.LanguageEnglish
+	cfg.WebDAV = config.WebDAVConfig{
+		BaseURL:    server.URL(),
+		Username:   "user",
+		Password:   "pass",
+		Auth:       config.AuthBasic,
+		RemoteRoot: "/backup",
+	}
+	cfg.Storage.TempDir = filepath.Join(base, "work")
+	cfg.Archive.Password = "archive-secret"
+	cfg.Upload = config.UploadConfig{PartSizeMiB: 1, Concurrency: 2, Retries: 1}
+	cfg.Profiles = []config.Profile{{
+		Name: "app", SourceDirs: []string{source}, RemoteDir: "/app", MultipartUpload: true,
+	}}
+	if err := config.Save(configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	runBinary := func(args ...string) string {
+		t.Helper()
+		command := exec.Command(binary, args...)
+		command.Stdin = strings.NewReader("")
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, output)
+		}
+		return string(output)
+	}
+	if output := runBinary("--upload", "app", "--yes"); !strings.Contains(output, "Upload complete") {
+		t.Fatalf("upload output = %q", output)
+	}
+	files := server.Files()
+	if !containsSuffix(files, ".manifest.json") {
+		t.Fatalf("remote files do not contain a final manifest: %v", files)
+	}
+	if containsSuffix(files, ".tar.gz.age") {
+		t.Fatalf("multipart upload also created a single-file archive: %v", files)
+	}
+	if output := runBinary("--list", "app"); !strings.Contains(output, ".tar.gz.age") {
+		t.Fatalf("list output = %q", output)
+	}
+
+	writeFile(t, filepath.Join(source, "payload.bin"), []byte("changed"), 0o600)
+	writeFile(t, filepath.Join(source, "extra.txt"), []byte("extra"), 0o600)
+	if output := runBinary("--download", "app", "--yes"); !strings.Contains(output, "Restore complete") {
+		t.Fatalf("download output = %q", output)
+	}
+	readFileEqual(t, filepath.Join(source, "payload.bin"), content)
+	if _, err := os.Stat(filepath.Join(source, "extra.txt")); !os.IsNotExist(err) {
+		t.Fatalf("restore kept extra file: %v", err)
+	}
+}
+
+func containsSuffix(values []string, suffix string) bool {
+	for _, value := range values {
+		if strings.HasSuffix(value, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 type snapshotEntry struct {

@@ -115,6 +115,38 @@ func TestLoadRejectsUnknownAndMistypedFields(t *testing.T) {
 	}
 }
 
+func TestUploadDefaultsAndMultipartProfileRoundTrip(t *testing.T) {
+	t.Parallel()
+	path := writeConfig(t, strings.TrimSpace(`
+profiles:
+  - name: app
+    source_dirs: /srv/app
+    remote_dir: /app
+    multipart_upload: true
+`)+"\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Upload.PartSizeMiB != 256 || cfg.Upload.Concurrency != 4 || cfg.Upload.Retries != 3 {
+		t.Fatalf("default upload config = %+v", cfg.Upload)
+	}
+	if !cfg.Profiles[0].MultipartUpload {
+		t.Fatal("multipart_upload was not loaded")
+	}
+	cfg.Upload.Concurrency = 8
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Upload.Concurrency != 8 || !reloaded.Profiles[0].MultipartUpload {
+		t.Fatalf("reloaded config = upload %+v, profile %+v", reloaded.Upload, reloaded.Profiles[0])
+	}
+}
+
 func TestProfileRestoreModeDefaultsToAskAndLegacyFieldsAreRejected(t *testing.T) {
 	t.Parallel()
 	missing := writeConfig(t, "profiles:\n  - name: app\n    source_dirs: /srv/app\n    remote_dir: /app\n")
@@ -228,6 +260,18 @@ func TestValidateRejectsInvalidConfiguration(t *testing.T) {
 		},
 		"missing CA": func(cfg *Config) {
 			cfg.WebDAV.CAFile = "/does/not/exist.pem"
+		},
+		"part size": func(cfg *Config) {
+			cfg.Upload.PartSizeMiB = 0
+		},
+		"concurrency low": func(cfg *Config) {
+			cfg.Upload.Concurrency = 0
+		},
+		"concurrency high": func(cfg *Config) {
+			cfg.Upload.Concurrency = 9
+		},
+		"negative retries": func(cfg *Config) {
+			cfg.Upload.Retries = -1
 		},
 	}
 	for name, mutate := range tests {

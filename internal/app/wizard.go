@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/SpiralTower/cnb-sync/internal/config"
@@ -66,6 +67,22 @@ func (a *App) configure(cfg *config.Config) int {
 	if cfg.Storage.TempDir, err = a.required(language, "本地暂存目录", "Local temporary directory", cfg.Storage.TempDir); err != nil {
 		return a.commandFailure(language, err)
 	}
+	if cfg.Upload.PartSizeMiB, err = a.uploadInteger(language,
+		"分片大小（MiB）", "Part size (MiB)", cfg.Upload.PartSizeMiB, 1); err != nil {
+		return a.commandFailure(language, err)
+	}
+	a.terminal.printf(language, "上传并发数：1–8\n", "Upload concurrency: 1-8\n")
+	concurrency, err := a.terminal.chooseRange(language, "上传并发数", "Upload concurrency", 1, 8, cfg.Upload.Concurrency)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	cfg.Upload.Concurrency = concurrency
+	retries, err := a.uploadInteger(language,
+		"失败重试次数", "Failure retries", int64(cfg.Upload.Retries), 0)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	cfg.Upload.Retries = int(retries)
 	if cfg.Archive.Password, err = a.terminal.secret(language, "默认归档密码", "Default archive password", cfg.Archive.Password); err != nil {
 		return a.commandFailure(language, err)
 	}
@@ -237,6 +254,11 @@ func (a *App) promptProfile(language string, current config.Profile) (config.Pro
 	if err != nil {
 		return config.Profile{}, err
 	}
+	current.MultipartUpload, err = a.terminal.confirm(language,
+		"启用分片上传？", "Enable multipart upload?", current.MultipartUpload)
+	if err != nil {
+		return config.Profile{}, err
+	}
 
 	modeDefault := 1
 	if current.RestoreMode == config.RestoreMerge {
@@ -262,6 +284,20 @@ func (a *App) promptProfile(language string, current config.Profile) (config.Pro
 		current.RestoreMode = config.RestoreAsk
 	}
 	return current, nil
+}
+
+func (a *App) uploadInteger(language, chinese, english string, current, minimum int64) (int64, error) {
+	for {
+		value, err := a.terminal.prompt(language, chinese, english, strconv.FormatInt(current, 10))
+		if err != nil {
+			return 0, err
+		}
+		number, err := strconv.ParseInt(value, 10, 64)
+		if err == nil && number >= minimum {
+			return number, nil
+		}
+		a.terminal.errorf(language, "请输入不小于 %d 的整数。\n", "Enter an integer no smaller than %d.\n", minimum)
+	}
 }
 
 func (a *App) promptSourceDirs(language string, current []string) ([]string, error) {

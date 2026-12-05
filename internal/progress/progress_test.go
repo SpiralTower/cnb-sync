@@ -65,6 +65,29 @@ func TestReaderStaysSeekableAndResetsProgress(t *testing.T) {
 	}
 }
 
+func TestPartReadersResetWithoutDoubleCountingRetries(t *testing.T) {
+	t.Parallel()
+	reporter := New(io.Discard, 10, "Upload", false)
+	first := reporter.PartReader("part-0", strings.NewReader("12345"))
+	second := reporter.PartReader("part-1", strings.NewReader("abcde"))
+	if _, err := io.Copy(io.Discard, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, second); err != nil {
+		t.Fatal(err)
+	}
+	reporter.SetPartProgress("part-0", 0)
+	if _, err := io.Copy(io.Discard, reporter.PartReader("part-0", strings.NewReader("12345"))); err != nil {
+		t.Fatal(err)
+	}
+	reporter.mu.Lock()
+	done := reporter.done
+	reporter.mu.Unlock()
+	if done != 10 {
+		t.Fatalf("progress after retry = %d, want 10", done)
+	}
+}
+
 func TestFormatting(t *testing.T) {
 	t.Parallel()
 	if got := formatBytes(1536); got != "1.5 KiB" {

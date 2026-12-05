@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SpiralTower/cnb-sync/internal/config"
 	"github.com/SpiralTower/cnb-sync/internal/progress"
@@ -78,7 +80,7 @@ func TestBasicUploadListDownloadAndPartCleanup(t *testing.T) {
 	downloadPath := t.TempDir() + "/download.age"
 	var downloadOutput bytes.Buffer
 	downloadProgress := progress.New(&downloadOutput, int64(len(data)), "Download", false)
-	if err := client.Download(profile, archives[1].Name, downloadPath, archives[1].Size, downloadProgress); err != nil {
+	if err := client.Download(profile, archives[1], downloadPath, downloadProgress); err != nil {
 		t.Fatalf("Download() error = %v", err)
 	}
 	downloadProgress.Finish()
@@ -204,22 +206,36 @@ func TestHTTPSVerificationSupportsCustomCAAndExplicitInsecureMode(t *testing.T) 
 }
 
 type testDAV struct {
-	t        *testing.T
-	authType string
-	server   *httptest.Server
-	mu       sync.Mutex
-	files    map[string][]byte
-	dirs     map[string]struct{}
-	failPut  bool
+	t                   *testing.T
+	authType            string
+	server              *httptest.Server
+	mu                  sync.Mutex
+	files               map[string][]byte
+	dirs                map[string]struct{}
+	failPut             bool
+	lockExistingMKCOL   bool
+	putFailures         map[string]int
+	putCounts           map[string]int
+	getFailures         map[string]int
+	activePartPUT       int
+	maxActivePartPUT    int
+	activePartGET       int
+	maxActivePartGET    int
+	partDelay           time.Duration
+	watchedManifest     string
+	watchedManifestSeen bool
 }
 
 func newTestDAV(t *testing.T, authType string) *testDAV {
 	t.Helper()
 	dav := &testDAV{
-		t:        t,
-		authType: authType,
-		files:    make(map[string][]byte),
-		dirs:     map[string]struct{}{"/dav/": {}, "/dav/backup/": {}},
+		t:           t,
+		authType:    authType,
+		files:       make(map[string][]byte),
+		dirs:        map[string]struct{}{"/dav/": {}, "/dav/backup/": {}},
+		putFailures: make(map[string]int),
+		putCounts:   make(map[string]int),
+		getFailures: make(map[string]int),
 	}
 	dav.server = httptest.NewServer(http.HandlerFunc(dav.serveHTTP))
 	return dav
@@ -262,6 +278,85 @@ func (d *testDAV) put(name string, data []byte) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.files[name] = append([]byte(nil), data...)
+}
+
+func (d *testDAV) failPart(name string, failures int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.putFailures[name] = failures
+}
+
+func (d *testDAV) rejectExistingMKCOL() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.lockExistingMKCOL = true
+}
+
+func (d *testDAV) dropPartGET(name string, failures int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.getFailures[name] = failures
+}
+
+func (d *testDAV) putCount(name string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.putCounts[name]
+}
+
+func (d *testDAV) maxPartPUT() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.maxActivePartPUT
+}
+
+func (d *testDAV) maxPartGET() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.maxActivePartGET
+}
+
+func (d *testDAV) setPartDelay(delay time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.partDelay = delay
+}
+
+func (d *testDAV) hasPrefix(prefix string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for name := range d.files {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *testDAV) filesWithPrefix(prefix string) []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var names []string
+	for name := range d.files {
+		if strings.HasPrefix(name, prefix) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (d *testDAV) watchManifest(name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.watchedManifest = name
+	d.watchedManifestSeen = false
+}
+
+func (d *testDAV) manifestWasVisibleDuringPartPut() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.watchedManifestSeen
 }
 
 func (d *testDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -310,6 +405,10 @@ func (d *testDAV) handleMKCOL(w http.ResponseWriter, r *http.Request) {
 	defer d.mu.Unlock()
 	name := r.URL.Path
 	if _, ok := d.dirs[name]; ok {
+		if d.lockExistingMKCOL {
+			w.WriteHeader(http.StatusLocked)
+			return
+		}
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -318,13 +417,39 @@ func (d *testDAV) handleMKCOL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *testDAV) handlePUT(w http.ResponseWriter, r *http.Request) {
+	base := path.Base(r.URL.Path)
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.failPut {
+		d.mu.Unlock()
 		http.Error(w, "injected failure", http.StatusInternalServerError)
 		return
 	}
+	d.putCounts[base]++
+	if d.putFailures[base] > 0 {
+		d.putFailures[base]--
+		d.mu.Unlock()
+		http.Error(w, "injected part failure", http.StatusInternalServerError)
+		return
+	}
+	part := strings.Contains(r.URL.Path, ".parts/") && strings.HasPrefix(base, "part-")
+	if part {
+		d.activePartPUT++
+		d.maxActivePartPUT = max(d.maxActivePartPUT, d.activePartPUT)
+		if d.watchedManifest != "" {
+			_, d.watchedManifestSeen = d.files[d.watchedManifest]
+		}
+	}
+	delay := d.partDelay
+	d.mu.Unlock()
+	if part && delay > 0 {
+		time.Sleep(delay)
+	}
 	data, err := io.ReadAll(r.Body)
+	d.mu.Lock()
+	if part {
+		d.activePartPUT--
+	}
+	defer d.mu.Unlock()
 	if err != nil {
 		http.Error(w, "read body", http.StatusBadRequest)
 		return
@@ -334,15 +459,53 @@ func (d *testDAV) handlePUT(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *testDAV) handleGET(w http.ResponseWriter, r *http.Request) {
+	base := path.Base(r.URL.Path)
 	d.mu.Lock()
+	part := strings.Contains(r.URL.Path, ".parts/") && strings.HasPrefix(base, "part-")
+	if part {
+		d.activePartGET++
+		d.maxActivePartGET = max(d.maxActivePartGET, d.activePartGET)
+	}
+	drop := d.getFailures[base] > 0
+	if drop {
+		d.getFailures[base]--
+	}
 	data, ok := d.files[r.URL.Path]
+	delay := d.partDelay
 	d.mu.Unlock()
+	if drop {
+		d.mu.Lock()
+		d.activePartGET--
+		d.mu.Unlock()
+		if hijacker, ok := w.(http.Hijacker); ok {
+			connection, _, err := hijacker.Hijack()
+			if err == nil {
+				_ = connection.Close()
+				return
+			}
+		}
+		http.Error(w, "injected timeout", http.StatusGatewayTimeout)
+		return
+	}
 	if !ok {
+		if part {
+			d.mu.Lock()
+			d.activePartGET--
+			d.mu.Unlock()
+		}
 		http.NotFound(w, r)
 		return
 	}
+	if part && delay > 0 {
+		time.Sleep(delay)
+	}
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
 	_, _ = w.Write(data)
+	if part {
+		d.mu.Lock()
+		d.activePartGET--
+		d.mu.Unlock()
+	}
 }
 
 func (d *testDAV) handlePROPFIND(w http.ResponseWriter, r *http.Request) {
@@ -449,8 +612,19 @@ func (d *testDAV) handleDELETE(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if _, ok := d.dirs[r.URL.Path]; ok {
-		delete(d.dirs, r.URL.Path)
+	directory := strings.TrimSuffix(r.URL.Path, "/") + "/"
+	if _, ok := d.dirs[directory]; ok {
+		prefix := directory
+		for name := range d.files {
+			if strings.HasPrefix(name, prefix) {
+				delete(d.files, name)
+			}
+		}
+		for name := range d.dirs {
+			if name == r.URL.Path || strings.HasPrefix(name, prefix) {
+				delete(d.dirs, name)
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

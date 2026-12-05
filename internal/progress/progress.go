@@ -16,6 +16,7 @@ type Reporter struct {
 	start       time.Time
 	last        time.Time
 	done        int64
+	parts       map[string]int64
 	finished    bool
 	mu          sync.Mutex
 }
@@ -29,6 +30,7 @@ func New(writer io.Writer, total int64, label string, interactive bool) *Reporte
 		interactive: interactive,
 		start:       now,
 		last:        now.Add(-time.Hour),
+		parts:       make(map[string]int64),
 	}
 }
 
@@ -38,6 +40,29 @@ func (r *Reporter) Reader(source io.Reader) io.Reader {
 		return &seekableReader{reader: tracked, source: seeker}
 	}
 	return tracked
+}
+
+// PartReader tracks one concurrent transfer. Seeking resets only this part's
+// contribution so retries do not count bytes twice.
+func (r *Reporter) PartReader(part string, source io.Reader) io.Reader {
+	tracked := &partReader{source: source, reporter: r, part: part}
+	if seeker, ok := source.(io.Seeker); ok {
+		return &seekablePartReader{partReader: tracked, source: seeker}
+	}
+	return tracked
+}
+
+// SetPartProgress records the current position of a part. It is useful for
+// restoring progress after a retry or for counting parts skipped by --resume.
+func (r *Reporter) SetPartProgress(part string, done int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if done < 0 {
+		done = 0
+	}
+	previous := r.parts[part]
+	r.parts[part] = done
+	r.done += done - previous
 }
 
 func (r *Reporter) Write(p []byte) (int, error) {
@@ -126,6 +151,37 @@ func (r *reader) Read(p []byte) (int, error) {
 type seekableReader struct {
 	*reader
 	source io.Seeker
+}
+
+type partReader struct {
+	source   io.Reader
+	reporter *Reporter
+	part     string
+}
+
+func (r *partReader) Read(p []byte) (int, error) {
+	n, err := r.source.Read(p)
+	if n > 0 {
+		r.reporter.mu.Lock()
+		r.reporter.parts[r.part] += int64(n)
+		r.reporter.done += int64(n)
+		r.reporter.render()
+		r.reporter.mu.Unlock()
+	}
+	return n, err
+}
+
+type seekablePartReader struct {
+	*partReader
+	source io.Seeker
+}
+
+func (r *seekablePartReader) Seek(offset int64, whence int) (int64, error) {
+	position, err := r.source.Seek(offset, whence)
+	if err == nil {
+		r.reporter.SetPartProgress(r.part, position)
+	}
+	return position, err
 }
 
 // Seek preserves retry support in upload clients and resets progress so a

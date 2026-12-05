@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -37,6 +38,7 @@ type Config struct {
 	WebDAV   WebDAVConfig  `yaml:"webdav"`
 	Storage  StorageConfig `yaml:"storage"`
 	Archive  ArchiveConfig `yaml:"archive"`
+	Upload   UploadConfig  `yaml:"upload"`
 	Profiles []Profile     `yaml:"profiles"`
 
 	languageSet bool
@@ -60,12 +62,19 @@ type ArchiveConfig struct {
 	Password string `yaml:"password"`
 }
 
+type UploadConfig struct {
+	PartSizeMiB int64 `yaml:"part_size_mib"`
+	Concurrency int   `yaml:"concurrency"`
+	Retries     int   `yaml:"retries"`
+}
+
 type Profile struct {
-	Name        string   `yaml:"name"`
-	SourceDirs  []string `yaml:"source_dirs"`
-	RestoreMode string   `yaml:"restore_mode"`
-	RemoteDir   string   `yaml:"remote_dir"`
-	Password    string   `yaml:"password"`
+	Name            string   `yaml:"name"`
+	SourceDirs      []string `yaml:"source_dirs"`
+	RestoreMode     string   `yaml:"restore_mode"`
+	RemoteDir       string   `yaml:"remote_dir"`
+	Password        string   `yaml:"password"`
+	MultipartUpload bool     `yaml:"multipart_upload"`
 }
 
 func (p *Profile) UnmarshalYAML(node *yaml.Node) error {
@@ -100,6 +109,10 @@ func (p *Profile) UnmarshalYAML(node *yaml.Node) error {
 			}
 		case "password":
 			if err := value.Decode(&p.Password); err != nil {
+				return err
+			}
+		case "multipart_upload":
+			if err := value.Decode(&p.MultipartUpload); err != nil {
 				return err
 			}
 		default:
@@ -140,6 +153,11 @@ func Defaults() Config {
 			RemoteRoot: "/backup",
 		},
 		Storage: StorageConfig{TempDir: "/opt/cnb-sync"},
+		Upload: UploadConfig{
+			PartSizeMiB: 256,
+			Concurrency: 4,
+			Retries:     3,
+		},
 	}
 }
 
@@ -330,6 +348,15 @@ func (c Config) Validate() error {
 	}
 	if err := validateTempDir(c.Storage.TempDir); err != nil {
 		return err
+	}
+	if c.Upload.PartSizeMiB <= 0 || c.Upload.PartSizeMiB > math.MaxInt64/(1024*1024) {
+		return errors.New("upload.part_size_mib is out of range")
+	}
+	if c.Upload.Concurrency < 1 || c.Upload.Concurrency > 8 {
+		return errors.New("upload.concurrency must be between 1 and 8")
+	}
+	if c.Upload.Retries < 0 {
+		return errors.New("upload.retries must not be negative")
 	}
 
 	seen := make(map[string]struct{}, len(c.Profiles))

@@ -81,6 +81,8 @@ func (a *App) runExplicit(opts options) int {
 	switch opts.command {
 	case commandUpload:
 		return a.upload(cfg, profile, opts.yes)
+	case commandResume:
+		return a.resume(cfg, profile)
 	case commandList:
 		return a.list(cfg, profile)
 	case commandDownload:
@@ -139,9 +141,9 @@ func (a *App) runMenu() int {
 
 	for {
 		a.terminal.printf(language,
-			"\n1. 上传备份\n2. 列出归档\n3. 下载恢复\n4. 更新配置\n5. 切换语言\n0. 退出\n",
-			"\n1. Upload backup\n2. List archives\n3. Download and restore\n4. Update configuration\n5. Switch language\n0. Exit\n")
-		choice, err := a.terminal.chooseRange(language, "请选择操作", "Select an operation", 0, 5, 0)
+			"\n1. 上传备份\n2. 列出归档\n3. 下载恢复\n4. 更新配置\n5. 切换语言\n6. 继续未完成的分片上传\n0. 退出\n",
+			"\n1. Upload backup\n2. List archives\n3. Download and restore\n4. Update configuration\n5. Switch language\n6. Resume an unfinished multipart upload\n0. Exit\n")
+		choice, err := a.terminal.chooseRange(language, "请选择操作", "Select an operation", 0, 6, 0)
 		if err != nil {
 			return a.commandFailure(language, err)
 		}
@@ -190,6 +192,13 @@ func (a *App) runMenu() int {
 				continue
 			}
 			language = chosen
+		case 6:
+			profile, err := a.selectProfile(cfg, "")
+			if err != nil {
+				a.commandFailure(language, err)
+				continue
+			}
+			a.resume(cfg, profile)
 		case 0:
 			return 0
 		}
@@ -205,6 +214,7 @@ func (a *App) upload(cfg config.Config, profile config.Profile, yes bool) int {
 	if err != nil {
 		return a.commandFailure(language, err)
 	}
+	client.ConfigureUpload(cfg.Upload)
 
 	at := a.Now().UTC()
 	name := backup.ArchiveName(profile.Name, at)
@@ -251,13 +261,97 @@ func (a *App) upload(cfg config.Config, profile config.Profile, yes bool) int {
 	}
 	label := message(language, "上传", "Upload")
 	reporter := progress.New(a.Out, info.Size(), label, a.TTY)
-	if err := client.Upload(profile, name, localPath, overwrite, reporter); err != nil {
-		_ = os.Remove(localPath)
-		return a.commandFailure(language, err)
+	var uploadErr error
+	if profile.MultipartUpload {
+		uploadErr = client.UploadMultipart(profile, name, localPath, overwrite, cfg.Upload, at, reporter)
+	} else {
+		uploadErr = client.Upload(profile, name, localPath, overwrite, reporter)
+	}
+	if uploadErr != nil {
+		if !profile.MultipartUpload {
+			_ = os.Remove(localPath)
+		}
+		return a.commandFailure(language, uploadErr)
 	}
 	reporter.Finish()
 	a.terminal.printf(language, "上传完成：%s\n本地加密归档：%s\n", "Upload complete: %s\nLocal encrypted archive: %s\n", name, localPath)
 	return 0
+}
+
+func (a *App) resume(cfg config.Config, profile config.Profile) int {
+	language := cfg.Language
+	if !profile.MultipartUpload {
+		return a.commandFailure(language, errors.New(message(language,
+			"该备份项未启用分片上传。", "multipart upload is not enabled for this profile.")))
+	}
+	if err := cfg.ValidateForRemote(); err != nil {
+		return a.commandFailure(language, err)
+	}
+	if err := ensurePrivateDirectory(cfg.Storage.TempDir); err != nil {
+		return a.commandFailure(language, err)
+	}
+	name, localPath, err := latestLocalArchive(cfg.Storage.TempDir, profile.Name, language)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	a.terminal.printf(language, "选中的本地归档：%s\n", "Selected local archive: %s\n", localPath)
+
+	client, err := remote.NewClient(cfg.WebDAV)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	client.ConfigureUpload(cfg.Upload)
+	completed, err := client.Exists(profile, name)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	if completed {
+		a.terminal.printf(language, "分片上传已完成：%s\n", "Multipart upload is already complete: %s\n", name)
+		return 0
+	}
+
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	label := message(language, "上传", "Upload")
+	reporter := progress.New(a.Out, info.Size(), label, a.TTY)
+	err = client.ResumeMultipart(profile, name, localPath, cfg.Upload, reporter)
+	if errors.Is(err, remote.ErrArchiveComplete) {
+		a.terminal.printf(language, "分片上传已完成：%s\n", "Multipart upload is already complete: %s\n", name)
+		return 0
+	}
+	if err != nil {
+		return a.commandFailure(language, err)
+	}
+	reporter.Finish()
+	a.terminal.printf(language, "续传完成：%s\n本地加密归档：%s\n", "Resume complete: %s\nLocal encrypted archive: %s\n", name, localPath)
+	return 0
+}
+
+func latestLocalArchive(directory, profile, language string) (string, string, error) {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return "", "", fmt.Errorf("list local encrypted archives: %w", err)
+	}
+	var newestName string
+	var newestTime time.Time
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		at, valid := backup.ParseArchiveName(profile, entry.Name())
+		if !valid || (!newestTime.IsZero() && !at.After(newestTime)) {
+			continue
+		}
+		newestName = entry.Name()
+		newestTime = at
+	}
+	if newestName == "" {
+		return "", "", fmt.Errorf(message(language,
+			"备份项 %s 没有可续传的本地加密归档。", "profile %s has no local encrypted archive to resume"), profile)
+	}
+	return newestName, filepath.Join(directory, newestName), nil
 }
 
 func (a *App) list(cfg config.Config, profile config.Profile) int {
@@ -269,6 +363,7 @@ func (a *App) list(cfg config.Config, profile config.Profile) int {
 	if err != nil {
 		return a.commandFailure(language, err)
 	}
+	client.ConfigureUpload(cfg.Upload)
 	archives, err := client.List(profile)
 	if err != nil {
 		return a.commandFailure(language, err)
@@ -302,6 +397,7 @@ func (a *App) download(cfg config.Config, profile config.Profile, yes, merge boo
 	if err != nil {
 		return a.commandFailure(language, err)
 	}
+	client.ConfigureUpload(cfg.Upload)
 	archives, err := client.List(profile)
 	if err != nil {
 		return a.commandFailure(language, err)
@@ -355,7 +451,7 @@ func (a *App) download(cfg config.Config, profile config.Profile, yes, merge boo
 	label := message(language, "下载", "Download")
 	reporter := progress.New(a.Out, selected.Size, label, a.TTY)
 	a.terminal.printf(language, "正在下载 %s\n", "Downloading %s\n", selected.Name)
-	if err := client.Download(profile, selected.Name, encryptedPath, selected.Size, reporter); err != nil {
+	if err := client.Download(profile, selected, encryptedPath, reporter); err != nil {
 		return a.commandFailure(language, err)
 	}
 	reporter.Finish()

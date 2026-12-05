@@ -9,6 +9,7 @@ import (
 const (
 	commandMenu     = "menu"
 	commandUpload   = "upload"
+	commandResume   = "resume"
 	commandList     = "list"
 	commandDownload = "download"
 	commandConfig   = "config"
@@ -53,6 +54,15 @@ func parseOptions(args []string) (options, error) {
 					return options{}, err
 				}
 			}
+		case arg == "--resume" || strings.HasPrefix(arg, "--resume="):
+			if err := setCommand(&result, &commandSeen, commandResume); err != nil {
+				return options{}, err
+			}
+			if value, ok := strings.CutPrefix(arg, "--resume="); ok {
+				if err := setProfile(&result, value); err != nil {
+					return options{}, err
+				}
+			}
 		case arg == "--list" || strings.HasPrefix(arg, "--list="):
 			if err := setCommand(&result, &commandSeen, commandList); err != nil {
 				return options{}, err
@@ -74,7 +84,8 @@ func parseOptions(args []string) (options, error) {
 		case strings.HasPrefix(arg, "-"):
 			return options{}, fmt.Errorf("unknown option %q", arg)
 		default:
-			if result.command != commandUpload && result.command != commandList && result.command != commandDownload {
+			if result.command != commandUpload && result.command != commandResume &&
+				result.command != commandList && result.command != commandDownload {
 				return options{}, fmt.Errorf("unexpected argument %q", arg)
 			}
 			if err := setProfile(&result, arg); err != nil {
