@@ -13,6 +13,7 @@ import (
 	"github.com/SpiralTower/cnb-sync/internal/config"
 	"github.com/SpiralTower/cnb-sync/internal/progress"
 	"github.com/SpiralTower/cnb-sync/internal/remote"
+	"github.com/SpiralTower/cnb-sync/internal/update"
 )
 
 type App struct {
@@ -23,6 +24,7 @@ type App struct {
 	Err        io.Writer
 	TTY        bool
 	Now        func() time.Time
+	Updater    update.Service
 
 	terminal *terminal
 }
@@ -36,6 +38,7 @@ func New(version string, in io.Reader, out, errOut io.Writer, tty bool) *App {
 		Err:        errOut,
 		TTY:        tty,
 		Now:        time.Now,
+		Updater:    update.NewClient(),
 	}
 }
 
@@ -61,7 +64,14 @@ func (a *App) Run(args []string) int {
 		return 0
 	case commandConfig:
 		return a.runConfig(opts.configSection)
+	case commandUpdate:
+		return a.runUpdate()
 	case commandMenu:
+		if len(args) == 0 && a.TTY {
+			if stop, code := a.checkForUpdateOnStartup(); stop {
+				return code
+			}
+		}
 		return a.runMenu()
 	default:
 		return a.runExplicit(opts)
@@ -140,9 +150,9 @@ func (a *App) runMenu() int {
 
 	for {
 		a.terminal.printf(language,
-			"\n1. 上传备份\n2. 列出归档\n3. 下载恢复\n4. 编辑备份项\n5. 更新配置\n6. 切换语言\n7. 继续未完成的分片上传\n0. 退出\n",
-			"\n1. Upload backup\n2. List archives\n3. Download and restore\n4. Edit profiles\n5. Update settings\n6. Switch language\n7. Resume an unfinished multipart upload\n0. Exit\n")
-		choice, err := a.terminal.chooseRange(language, "请选择操作", "Select an operation", 0, 7, 0)
+			"\n1. 上传备份\n2. 列出归档\n3. 下载恢复\n4. 编辑备份项\n5. 更新配置\n6. 切换语言\n7. 继续未完成的分片上传\n8. 检查更新\n0. 退出\n",
+			"\n1. Upload backup\n2. List archives\n3. Download and restore\n4. Edit profiles\n5. Update settings\n6. Switch language\n7. Resume an unfinished multipart upload\n8. Check for updates\n0. Exit\n")
+		choice, err := a.terminal.chooseRange(language, "请选择操作", "Select an operation", 0, 8, 0)
 		if err != nil {
 			return a.commandFailure(language, err)
 		}
@@ -196,6 +206,10 @@ func (a *App) runMenu() int {
 				continue
 			}
 			a.resume(cfg, profile)
+		case 8:
+			if stop, code := a.checkForUpdateInMenu(language); stop {
+				return code
+			}
 		case 0:
 			return 0
 		}

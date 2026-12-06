@@ -68,6 +68,7 @@ cnb-sync --list [profile]
 cnb-sync --download [profile] [--merge] [--yes]
 cnb-sync --config=profiles
 cnb-sync --config=settings
+cnb-sync --update
 cnb-sync --help
 cnb-sync --version
 ```

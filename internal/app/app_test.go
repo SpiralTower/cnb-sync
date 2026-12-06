@@ -830,13 +830,15 @@ func TestMenuSwitchLanguagePersistsAndChangesSession(t *testing.T) {
 	if !strings.Contains(out.String(), "4. Edit profiles") ||
 		!strings.Contains(out.String(), "5. Update settings") ||
 		!strings.Contains(out.String(), "6. Switch language") ||
-		!strings.Contains(out.String(), "7. Resume an unfinished multipart upload") {
+		!strings.Contains(out.String(), "7. Resume an unfinished multipart upload") ||
+		!strings.Contains(out.String(), "8. Check for updates") {
 		t.Fatalf("English menu numbering = %q", out.String())
 	}
 	if !strings.Contains(out.String(), "4. 编辑备份项") ||
 		!strings.Contains(out.String(), "5. 更新配置") ||
 		!strings.Contains(out.String(), "6. 切换语言") ||
-		!strings.Contains(out.String(), "7. 继续未完成的分片上传") {
+		!strings.Contains(out.String(), "7. 继续未完成的分片上传") ||
+		!strings.Contains(out.String(), "8. 检查更新") {
 		t.Fatalf("Chinese menu numbering = %q", out.String())
 	}
 	if got := strings.Count(out.String(), "请选择操作"); got != 1 {
@@ -1244,6 +1246,9 @@ func TestExplicitHelpUsesConfiguredLanguage(t *testing.T) {
 	if !strings.Contains(out.String(), "--resume") {
 		t.Fatalf("help output does not document --resume: %q", out.String())
 	}
+	if !strings.Contains(out.String(), "--update") {
+		t.Fatalf("help output does not document --update: %q", out.String())
+	}
 	if !strings.Contains(out.String(), "--config=profiles") ||
 		!strings.Contains(out.String(), "--config=settings") {
 		t.Fatalf("help output does not document both config commands: %q", out.String())
@@ -1270,10 +1275,13 @@ func TestParseOptions(t *testing.T) {
 		{args: []string{"--download", "app", "--merge"}, command: commandDownload, profile: "app", merge: true},
 		{args: []string{"--resume", "app"}, command: commandResume, profile: "app"},
 		{args: []string{"--resume=app"}, command: commandResume, profile: "app"},
+		{args: []string{"--update"}, command: commandUpdate},
 		{args: []string{"--config=profiles"}, command: commandConfig, section: configSectionProfiles},
 		{args: []string{"--config=settings"}, command: commandConfig, section: configSectionSettings},
 		{args: []string{"--list", "one", "two"}, wantErr: true},
 		{args: []string{"--upload", "--list"}, wantErr: true},
+		{args: []string{"--update", "--list"}, wantErr: true},
+		{args: []string{"--update", "app"}, wantErr: true},
 		{args: []string{"--upload", "app", "--merge"}, wantErr: true},
 		{args: []string{"--list", "app", "--merge"}, wantErr: true},
 		{args: []string{"--yes"}, wantErr: true},

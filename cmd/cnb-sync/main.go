@@ -4,6 +4,7 @@ import (
 	"os"
 
 	"github.com/SpiralTower/cnb-sync/internal/app"
+	"golang.org/x/term"
 )
 
 var version = "dev"
@@ -19,9 +20,5 @@ func main() {
 }
 
 func isTerminal(file *os.File) bool {
-	info, err := file.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(file.Fd()))
 }

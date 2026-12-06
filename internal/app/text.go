@@ -23,10 +23,16 @@ Usage:
   cnb-sync --download [profile] [--merge] [--yes]
   cnb-sync --config=profiles
   cnb-sync --config=settings
+  cnb-sync --update
   cnb-sync --help
   cnb-sync --version
 
 Creates age-encrypted tar.gz backups and stores them on WebDAV.
+--update downloads and verifies the latest GitHub release without requiring a configuration file.
+An interactive startup checks GitHub Releases and defaults to [N] when an update is available.
+Explicit commands and development builds do not check automatically.
+No sudo is attempted; use an account that can write the installation directory.
+Restart cnb-sync after a successful update.
 --config=profiles edits backup profiles only.
 --config=settings edits global settings and keeps profiles.
 --resume continues the newest local multipart upload that is not complete.
@@ -45,10 +51,16 @@ Replace mode deletes files outside the archive.
   cnb-sync --download [备份项] [--merge] [--yes]
   cnb-sync --config=profiles
   cnb-sync --config=settings
+  cnb-sync --update
   cnb-sync --help
   cnb-sync --version
 
 创建 age 加密 tar.gz 备份并存储到 WebDAV。
+--update 从 GitHub Releases 下载并校验最新版本，不依赖配置文件。
+交互式无参数启动会检查 GitHub Releases，发现新版时默认选择 [N]。
+显式命令和开发构建不会自动检查。
+不会自动使用 sudo；请使用对安装目录有写权限的身份运行。
+更新成功后请重新启动 cnb-sync。
 --config=profiles 仅编辑备份项。
 --config=settings 仅更新全局配置并保留备份项。
 --resume 续传最新的、尚未完成的本地分片上传。

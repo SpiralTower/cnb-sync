@@ -13,6 +13,7 @@ const (
 	commandList     = "list"
 	commandDownload = "download"
 	commandConfig   = "config"
+	commandUpdate   = "update"
 	commandHelp     = "help"
 	commandVersion  = "version"
 
@@ -43,6 +44,10 @@ func parseOptions(args []string) (options, error) {
 			}
 		case arg == "--version" || arg == "-v":
 			if err := setCommand(&result, &commandSeen, commandVersion); err != nil {
+				return options{}, err
+			}
+		case arg == "--update":
+			if err := setCommand(&result, &commandSeen, commandUpdate); err != nil {
 				return options{}, err
 			}
 		case arg == "--config":
