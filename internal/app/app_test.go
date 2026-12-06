@@ -1698,6 +1698,7 @@ type appDAV struct {
 	server        *httptest.Server
 	mu            sync.Mutex
 	files         map[string][]byte
+	fileSizes     map[string]int64
 	dirs          map[string]struct{}
 	failParts     map[string]int
 	failDownloads map[string]int
@@ -1707,6 +1708,7 @@ func newAppDAV(t *testing.T) *appDAV {
 	t.Helper()
 	dav := &appDAV{
 		files:         make(map[string][]byte),
+		fileSizes:     make(map[string]int64),
 		dirs:          map[string]struct{}{"/dav/": {}, "/dav/backup/": {}},
 		failParts:     make(map[string]int),
 		failDownloads: make(map[string]int),
@@ -1739,6 +1741,16 @@ func (d *appDAV) failDownload(name string, failures int) {
 	d.failDownloads[name] = failures
 }
 
+func (d *appDAV) addArchive(name string, size int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	category := "/dav/backup/app/"
+	archivePath := category + name
+	d.dirs[category] = struct{}{}
+	d.files[archivePath] = []byte("archive")
+	d.fileSizes[archivePath] = size
+}
+
 func (d *appDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	user, password, ok := r.BasicAuth()
 	if !ok || user != "user" || password != "pass" {
@@ -1769,6 +1781,7 @@ func (d *appDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		d.mu.Lock()
 		d.files[r.URL.Path] = data
+		d.fileSizes[r.URL.Path] = int64(len(data))
 		d.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodGet:
@@ -1795,6 +1808,7 @@ func (d *appDAV) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		d.mu.Lock()
 		delete(d.files, r.URL.Path)
+		delete(d.fileSizes, r.URL.Path)
 		d.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -1850,7 +1864,11 @@ func (d *appDAV) children(parent string) []appDAVChild {
 	children := make([]appDAVChild, 0, len(names))
 	for name := range names {
 		_, isDir := d.dirs[name]
-		children = append(children, appDAVChild{name: name, isDir: isDir, size: int64(len(d.files[name]))})
+		size := d.fileSizes[name]
+		if size == 0 {
+			size = int64(len(d.files[name]))
+		}
+		children = append(children, appDAVChild{name: name, isDir: isDir, size: size})
 	}
 	sort.Slice(children, func(i, j int) bool { return children[i].name < children[j].name })
 	return children
@@ -1885,7 +1903,9 @@ func (d *appDAV) move(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.files[destination.Path] = data
+	d.fileSizes[destination.Path] = d.fileSizes[r.URL.Path]
 	delete(d.files, r.URL.Path)
+	delete(d.fileSizes, r.URL.Path)
 	w.WriteHeader(http.StatusCreated)
 }
 

@@ -391,12 +391,23 @@ func (a *App) list(cfg config.Config, profile config.Profile) int {
 		a.terminal.printf(language, "%s\n", "%s\n", noArchives(language, profile.Name))
 		return 0
 	}
-	a.terminal.printf(language, "%-42s  %-12s  %-20s  %12s\n", "%-42s  %-12s  %-20s  %12s\n",
-		message(language, "文件", "File"), categoryLabel(language), message(language, "归档时间（UTC）", "Archive time (UTC)"), message(language, "大小", "Size"))
-	for _, archive := range archives {
-		a.terminal.printf(language, "%-42s  %-12s  %-20s  %12d\n", "%-42s  %-12s  %-20s  %12d\n",
-			archive.Name, archive.Category, archive.Time.UTC().Format("2006-01-02 15:04:05"), archive.Size)
+	headers := []string{
+		message(language, "文件", "File"),
+		categoryLabel(language),
+		message(language, "归档时间（UTC）", "Archive time (UTC)"),
+		message(language, "大小", "Size"),
 	}
+	rows := make([][]string, 0, len(archives))
+	for _, archive := range archives {
+		rows = append(rows, []string{
+			archive.Name,
+			archive.Category,
+			archive.Time.UTC().Format("2006-01-02 15:04:05"),
+			formatArchiveSize(archive.Size),
+		})
+	}
+	alignments := []tableAlignment{tableAlignLeft, tableAlignLeft, tableAlignLeft, tableAlignRight}
+	a.terminal.printf(language, "%s", "%s", renderTable(headers, rows, alignments))
 	return 0
 }
 
@@ -429,8 +440,8 @@ func (a *App) download(cfg config.Config, profile config.Profile, yes, merge boo
 	if !yes {
 		a.terminal.printf(language, "可用归档（按时间倒序）：\n", "Available archives (newest first):\n")
 		for index, archive := range archives {
-			a.terminal.printf("%d. %s  %s  %d B\n", "%d. %s  %s  %d B\n", "%d. %s  %s  %d B\n",
-				index+1, archive.Name, archive.Time.UTC().Format("2006-01-02 15:04:05"), archive.Size)
+			a.terminal.printf("%d. %s  %s  %s\n", "%d. %s  %s  %s\n", "%d. %s  %s  %s\n",
+				index+1, archive.Name, archive.Time.UTC().Format("2006-01-02 15:04:05"), formatArchiveSize(archive.Size))
 		}
 		index, err := a.terminal.choose(language, "选择归档（回车为最新）", "Select an archive (Enter for latest)", len(archives), 1)
 		if err != nil {
