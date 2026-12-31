@@ -62,13 +62,27 @@ func TestArchiveListUsesSizeUnitsAndKeepsNewestFirst(t *testing.T) {
 	}
 
 	dataRowWidth := -1
-	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	sizeColumn := displayWidth(lines[0][:strings.Index(lines[0], "大小")])
+	for _, line := range lines {
 		if strings.Contains(line, newest) || strings.Contains(line, older) {
 			width := displayWidth(line)
 			if dataRowWidth >= 0 && width != dataRowWidth {
 				t.Fatalf("archive rows have different right edges: %d and %d\n%s", dataRowWidth, width, output)
 			}
 			dataRowWidth = width
+			if strings.Contains(line, "307.7 MB") {
+				got := displayWidth(line[:strings.Index(line, "307.7 MB")])
+				if got != sizeColumn {
+					t.Fatalf("size column starts at %d, want left-aligned column %d:\n%s", got, sizeColumn, output)
+				}
+			}
+			if strings.Contains(line, "274.2 MB") {
+				got := displayWidth(line[:strings.Index(line, "274.2 MB")])
+				if got != sizeColumn {
+					t.Fatalf("size column starts at %d, want left-aligned column %d:\n%s", got, sizeColumn, output)
+				}
+			}
 		}
 	}
 }

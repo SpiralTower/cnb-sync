@@ -118,6 +118,17 @@ func (t *terminal) confirm(language, chinese, english string, defaultValue bool)
 	}
 }
 
+func (t *terminal) confirmDeletion(language, name string) (bool, error) {
+	value, err := t.prompt(language,
+		fmt.Sprintf("确认删除备份项 %s？ [y/N]", name),
+		fmt.Sprintf("Delete profile %s? [y/N]", name),
+		"")
+	if err != nil {
+		return false, err
+	}
+	return value == "y", nil
+}
+
 func (t *terminal) choose(language, chinese, english string, count int, defaultValue int) (int, error) {
 	return t.chooseRange(language, chinese, english, 1, count, defaultValue)
 }

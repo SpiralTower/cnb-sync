@@ -29,6 +29,7 @@ type RestoreMode string
 const (
 	RestoreReplace RestoreMode = "replace"
 	RestoreMerge   RestoreMode = "merge"
+	RestoreKeep    RestoreMode = "keep"
 )
 
 type RestoreAction string
@@ -37,6 +38,8 @@ const (
 	RestoreActionNew       RestoreAction = "new"
 	RestoreActionOverwrite RestoreAction = "overwrite"
 	RestoreActionMerge     RestoreAction = "merge"
+	RestoreActionKeep      RestoreAction = "keep"
+	RestoreActionDelete    RestoreAction = "delete"
 )
 
 type RestoreEvent struct {
@@ -46,11 +49,17 @@ type RestoreEvent struct {
 }
 
 type RestoreOptions struct {
-	Mode   RestoreMode
-	OnItem func(RestoreEvent)
+	Mode      RestoreMode
+	Overrides []RestoreOverride
+	OnItem    func(RestoreEvent)
 
 	ops    directoryOps
 	mounts map[string]struct{}
+}
+
+type RestoreOverride struct {
+	Path string
+	Mode RestoreMode
 }
 
 type archiveBundle struct {
@@ -73,6 +82,10 @@ type preparedTargetRestore struct {
 	stageDirs    []directoryMetadata
 	plan         mergePlan
 	appliedMerge []appliedMergeOperation
+	treePlan     *restoreTreePlan
+	appliedTree  []appliedRestoreOperation
+	treeOriginal []directoryMetadata
+	treeFinal    []directoryMetadata
 	movedOld     []string
 	installed    []string
 	oldReplaced  bool
@@ -86,10 +99,14 @@ func Restore(encryptedPath string, targetDirs []string, password string, options
 	if password == "" {
 		return errors.New("archive password is required")
 	}
-	if options.Mode != RestoreReplace && options.Mode != RestoreMerge {
+	if options.Mode != RestoreReplace && options.Mode != RestoreMerge && options.Mode != RestoreKeep {
 		return fmt.Errorf("unsupported restore mode %q", options.Mode)
 	}
 	targetDirs, err := normalizeRestoreTargets(targetDirs)
+	if err != nil {
+		return err
+	}
+	overrides, err := normalizeRestoreOverrides(targetDirs, options.Overrides)
 	if err != nil {
 		return err
 	}
@@ -113,8 +130,14 @@ func Restore(encryptedPath string, targetDirs []string, password string, options
 		if err != nil {
 			return fmt.Errorf("inspect restore target %s: %w", target, err)
 		}
-		if err := inspection.Validate(options.Mode); err != nil {
-			return fmt.Errorf("restore target %s: %w", target, err)
+		var validateErr error
+		if len(overrides) > 0 {
+			validateErr = inspection.ValidateWithRules(options.Mode)
+		} else {
+			validateErr = inspection.Validate(options.Mode)
+		}
+		if validateErr != nil {
+			return fmt.Errorf("restore target %s: %w", target, validateErr)
 		}
 		inspections[i] = inspection
 	}
@@ -133,7 +156,9 @@ func Restore(encryptedPath string, targetDirs []string, password string, options
 	hardlinks := &restoreHardlinkState{links: make(map[fileIdentity]string)}
 	prepared := make([]*preparedTargetRestore, len(targetDirs))
 	for i, target := range targetDirs {
-		item, err := prepareTargetRestore(target, bundle.sourceTrees[i], options.Mode, inspections[i], ops, hardlinks)
+		item, err := prepareTargetRestore(
+			target, bundle.sourceTrees[i], options.Mode, overrides, inspections[i], ops, hardlinks,
+		)
 		if err != nil {
 			prepareErr := fmt.Errorf("prepare restore target %s: %w", target, err)
 			var cleanupErrors []error
@@ -363,14 +388,24 @@ func validateExtractedArchive(root string, manifest archiveManifest) ([]string, 
 	return result, nil
 }
 
-func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspection RestoreTargetInspection, ops directoryOps, hardlinks *restoreHardlinkState) (prepared *preparedTargetRestore, retErr error) {
+func prepareTargetRestore(
+	target, sourceTree string,
+	mode RestoreMode,
+	overrides []RestoreOverride,
+	inspection RestoreTargetInspection,
+	ops directoryOps,
+	hardlinks *restoreHardlinkState,
+) (prepared *preparedTargetRestore, retErr error) {
 	item := &preparedTargetRestore{
 		target:     target,
 		mode:       mode,
 		inspection: inspection,
 		ops:        ops,
 	}
-	if (mode == RestoreMerge && inspection.Exists) || (mode == RestoreReplace && inspection.IsMountPoint) {
+	useTreePlan := inspection.Exists && inspection.IsDirectory && inspection.IsSymlink == false &&
+		(mode == RestoreKeep || len(overrides) > 0)
+	if useTreePlan || (mode == RestoreMerge && inspection.Exists) ||
+		(mode == RestoreReplace && inspection.IsMountPoint) {
 		originalRoot, err := snapshotDirectory(target, ".")
 		if err != nil {
 			return nil, err
@@ -380,7 +415,8 @@ func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspectio
 
 	rootParent := filepath.Dir(target)
 	rootPattern := "." + filepath.Base(target) + ".restore-*"
-	if (mode == RestoreReplace && inspection.IsMountPoint) || (mode == RestoreMerge && inspection.Exists) {
+	if (mode == RestoreReplace && inspection.IsMountPoint) ||
+		(mode == RestoreMerge && inspection.Exists) || useTreePlan {
 		rootParent = target
 		rootPattern = transactionPrefix
 	}
@@ -419,6 +455,65 @@ func prepareTargetRestore(target, sourceTree string, mode RestoreMode, inspectio
 		return nil, errors.New("restore stage has no root directory metadata")
 	}
 	item.stageDirs = stageDirs
+	if useTreePlan {
+		plan, err := planRestoreTree(item.stage, target, mode, overrides, item.stageDirs)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateRestoreTreePlan(plan, target); err != nil {
+			return nil, err
+		}
+		if err := validateRestoreTreeMounts(plan, target, inspection.NestedMountPoints); err != nil {
+			return nil, err
+		}
+		for _, name := range plan.existingDirs {
+			relativePath, err := filepath.Rel(target, name)
+			if err != nil {
+				return nil, err
+			}
+			relativeSlash := filepath.ToSlash(relativePath)
+			replaced := false
+			for _, operation := range plan.operations {
+				if operation.targetExists && pathWithin(operation.relative, relativeSlash) {
+					replaced = true
+					break
+				}
+			}
+			if replaced {
+				continue
+			}
+			var original directoryMetadata
+			if name == target {
+				original = item.originalRoot
+			} else {
+				original, err = snapshotDirectory(name, relativeSlash)
+				if err != nil {
+					return nil, err
+				}
+			}
+			item.treeOriginal = append(item.treeOriginal, original)
+			final := original
+			if metadata, ok := plan.metadata[name]; ok {
+				final.metadata = metadata
+			}
+			item.treeFinal = append(item.treeFinal, final)
+		}
+		for _, name := range plan.installedDirs {
+			metadata, ok := plan.metadata[name]
+			if !ok {
+				return nil, fmt.Errorf("restore plan has no metadata for installed directory %s", name)
+			}
+			item.treeFinal = append(item.treeFinal, directoryMetadata{
+				path:     name,
+				metadata: metadata,
+			})
+		}
+		item.treePlan = &plan
+		item.events = append([]RestoreEvent(nil), plan.events...)
+		setEventTargets(item.events, target)
+		cleanup = false
+		return item, nil
+	}
 	if mode == RestoreReplace && !inspection.IsMountPoint {
 		cleanup = false
 		return item, nil
@@ -475,12 +570,13 @@ func setEventTargets(events []RestoreEvent, target string) {
 }
 
 func (p *preparedTargetRestore) apply() error {
+	if p.treePlan != nil {
+		return p.applyRestoreTree()
+	}
 	switch {
 	case p.mode == RestoreReplace && p.inspection.IsMountPoint:
 		return p.applyMountPointReplace()
-	case p.mode == RestoreReplace:
-		return p.applyDirectoryReplace()
-	case !p.inspection.Exists:
+	case p.mode == RestoreReplace || !p.inspection.Exists:
 		return p.applyDirectoryReplace()
 	default:
 		return p.applyMerge()
@@ -488,6 +584,9 @@ func (p *preparedTargetRestore) apply() error {
 }
 
 func (p *preparedTargetRestore) applyStageMetadata() error {
+	if p.treePlan != nil {
+		return nil
+	}
 	if (p.mode == RestoreReplace && p.inspection.IsMountPoint) ||
 		(p.mode == RestoreMerge && p.inspection.Exists) {
 		return nil
@@ -578,6 +677,9 @@ func applyStageDirectoryMetadata(stageDirs []directoryMetadata, target string) e
 }
 
 func (p *preparedTargetRestore) rollback() error {
+	if p.treePlan != nil {
+		return p.rollbackRestoreTree()
+	}
 	switch {
 	case p.mode == RestoreReplace && p.inspection.IsMountPoint:
 		return p.rollbackMountPointReplace()
@@ -645,6 +747,9 @@ func (p *preparedTargetRestore) rollbackMountPointReplace() error {
 func (p *preparedTargetRestore) commit() error {
 	if err := p.ops.RemoveAll(p.root); err != nil {
 		return fmt.Errorf("clean restore transaction for %s: %w", p.target, err)
+	}
+	if p.treePlan != nil {
+		return restoreDirectoryMetadata(p.treeFinal)
 	}
 	switch {
 	case p.mode == RestoreReplace && p.inspection.IsMountPoint:

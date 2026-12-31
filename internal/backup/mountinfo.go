@@ -24,9 +24,20 @@ type RestoreTargetInspection struct {
 }
 
 func (i RestoreTargetInspection) Validate(mode RestoreMode) error {
+	return i.validate(mode, false)
+}
+
+// ValidateWithRules permits a nested mount point during replace because path
+// rules can preserve it. The restore planner still rejects every operation
+// that would write through that mount.
+func (i RestoreTargetInspection) ValidateWithRules(mode RestoreMode) error {
+	return i.validate(mode, true)
+}
+
+func (i RestoreTargetInspection) validate(mode RestoreMode, allowNestedMounts bool) error {
 	switch mode {
 	case RestoreReplace:
-		if len(i.NestedMountPoints) > 0 {
+		if len(i.NestedMountPoints) > 0 && !allowNestedMounts {
 			return fmt.Errorf("restore target contains nested mount points: %s",
 				strings.Join(i.NestedMountPoints, ", "))
 		}
@@ -36,12 +47,12 @@ func (i RestoreTargetInspection) Validate(mode RestoreMode) error {
 		if i.IsMountPoint && !i.IsDirectory {
 			return errors.New("mount-point restore target must be a directory")
 		}
-	case RestoreMerge:
+	case RestoreMerge, RestoreKeep:
 		if i.IsSymlink {
-			return errors.New("merge restore target must not be a symbolic link")
+			return fmt.Errorf("%s restore target must not be a symbolic link", mode)
 		}
 		if i.Exists && !i.IsDirectory {
-			return errors.New("merge restore target must be a directory")
+			return fmt.Errorf("%s restore target must be a directory", mode)
 		}
 	default:
 		return fmt.Errorf("unsupported restore mode %q", mode)
@@ -95,6 +106,7 @@ func inspectRestoreTarget(targetDir string, mounts map[string]struct{}) (Restore
 	inspection.Strategies = append(inspection.Strategies, RestoreReplace)
 	if !inspection.IsSymlink && (!inspection.Exists || inspection.IsDirectory) {
 		inspection.Strategies = append(inspection.Strategies, RestoreMerge)
+		inspection.Strategies = append(inspection.Strategies, RestoreKeep)
 	}
 	return inspection, nil
 }

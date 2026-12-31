@@ -28,6 +28,7 @@ const (
 	AuthDigest      = "digest"
 	RestoreReplace  = "replace"
 	RestoreMerge    = "merge"
+	RestoreKeep     = "keep"
 	RestoreAsk      = "ask"
 )
 
@@ -69,12 +70,18 @@ type UploadConfig struct {
 }
 
 type Profile struct {
-	Name            string   `yaml:"name"`
-	SourceDirs      []string `yaml:"source_dirs"`
-	RestoreMode     string   `yaml:"restore_mode"`
-	RemoteDir       string   `yaml:"remote_dir"`
-	Password        string   `yaml:"password"`
-	MultipartUpload bool     `yaml:"multipart_upload"`
+	Name             string            `yaml:"name"`
+	SourceDirs       []string          `yaml:"source_dirs"`
+	RestoreMode      string            `yaml:"restore_mode"`
+	RestoreOverrides []RestoreOverride `yaml:"restore_overrides"`
+	RemoteDir        string            `yaml:"remote_dir"`
+	Password         string            `yaml:"password"`
+	MultipartUpload  bool              `yaml:"multipart_upload"`
+}
+
+type RestoreOverride struct {
+	Path string `yaml:"path"`
+	Mode string `yaml:"mode"`
 }
 
 func (p *Profile) UnmarshalYAML(node *yaml.Node) error {
@@ -103,6 +110,10 @@ func (p *Profile) UnmarshalYAML(node *yaml.Node) error {
 			if err := value.Decode(&p.RestoreMode); err != nil {
 				return err
 			}
+		case "restore_overrides":
+			if err := decodeRestoreOverrides(value, &p.RestoreOverrides); err != nil {
+				return err
+			}
 		case "remote_dir":
 			if err := value.Decode(&p.RemoteDir); err != nil {
 				return err
@@ -119,6 +130,48 @@ func (p *Profile) UnmarshalYAML(node *yaml.Node) error {
 			return fmt.Errorf("field %s not found in type config.Profile", key)
 		}
 	}
+	return nil
+}
+
+func decodeRestoreOverrides(node *yaml.Node, target *[]RestoreOverride) error {
+	if node.Kind != yaml.SequenceNode {
+		return errors.New("restore_overrides must be a list")
+	}
+	if len(node.Content) == 0 {
+		*target = nil
+		return nil
+	}
+	overrides := make([]RestoreOverride, len(node.Content))
+	for index, item := range node.Content {
+		if item.Kind != yaml.MappingNode {
+			return fmt.Errorf("restore_overrides[%d] must be a mapping", index)
+		}
+		seen := make(map[string]struct{}, len(item.Content)/2)
+		for field := 0; field+1 < len(item.Content); field += 2 {
+			key := item.Content[field].Value
+			value := item.Content[field+1]
+			if _, ok := seen[key]; ok {
+				return fmt.Errorf("restore_overrides[%d]: duplicate field %q", index, key)
+			}
+			seen[key] = struct{}{}
+			switch key {
+			case "path":
+				if err := value.Decode(&overrides[index].Path); err != nil {
+					return fmt.Errorf("restore_overrides[%d].path: %w", index, err)
+				}
+			case "mode":
+				if err := value.Decode(&overrides[index].Mode); err != nil {
+					return fmt.Errorf("restore_overrides[%d].mode: %w", index, err)
+				}
+			default:
+				return fmt.Errorf("restore_overrides[%d]: field %s not found in type config.RestoreOverride", index, key)
+			}
+		}
+		if overrides[index].Path == "" || overrides[index].Mode == "" {
+			return fmt.Errorf("restore_overrides[%d] requires path and mode", index)
+		}
+	}
+	*target = overrides
 	return nil
 }
 
@@ -312,6 +365,13 @@ func (c *Config) Normalize() {
 		if c.Profiles[i].RestoreMode == "" {
 			c.Profiles[i].RestoreMode = RestoreAsk
 		}
+		for j := range c.Profiles[i].RestoreOverrides {
+			override := &c.Profiles[i].RestoreOverrides[j]
+			if override.Path != "" {
+				override.Path = filepath.Clean(override.Path)
+			}
+			override.Mode = strings.ToLower(strings.TrimSpace(override.Mode))
+		}
 		c.Profiles[i].RemoteDir = normalizeRemotePath(c.Profiles[i].RemoteDir)
 	}
 }
@@ -376,14 +436,59 @@ func (c Config) Validate() error {
 				return fmt.Errorf("profiles[%d].source_dirs[%d]: %w", i, sourceIndex, err)
 			}
 		}
-		if profile.RestoreMode != RestoreReplace && profile.RestoreMode != RestoreMerge && profile.RestoreMode != RestoreAsk {
-			return fmt.Errorf("profiles[%d].restore_mode must be %q, %q, or %q", i, RestoreReplace, RestoreMerge, RestoreAsk)
+		if profile.RestoreMode != RestoreReplace && profile.RestoreMode != RestoreMerge &&
+			profile.RestoreMode != RestoreKeep && profile.RestoreMode != RestoreAsk {
+			return fmt.Errorf("profiles[%d].restore_mode must be %q, %q, %q, or %q",
+				i, RestoreReplace, RestoreMerge, RestoreKeep, RestoreAsk)
+		}
+		if err := ValidateRestoreOverrides(profile.SourceDirs, profile.RestoreOverrides); err != nil {
+			return fmt.Errorf("profiles[%d].restore_overrides: %w", i, err)
 		}
 		if !validRemotePath(profile.RemoteDir) {
 			return fmt.Errorf("profiles[%d].remote_dir must be an absolute path without dot segments", i)
 		}
 	}
 	return nil
+}
+
+// ValidateRestoreOverrides checks that each rule names a path below a source
+// directory and that normalized paths are unique.
+func ValidateRestoreOverrides(sourceDirs []string, overrides []RestoreOverride) error {
+	seen := make(map[string]struct{}, len(overrides))
+	for index, override := range overrides {
+		if override.Path == "" || !filepath.IsAbs(override.Path) || filepath.Clean(override.Path) == "/" {
+			return fmt.Errorf("rule[%d].path must be an absolute path other than /", index)
+		}
+		cleanPath := filepath.Clean(override.Path)
+		within := false
+		for _, sourceDir := range sourceDirs {
+			cleanSource := filepath.Clean(sourceDir)
+			if cleanPath != cleanSource && promptPathWithin(cleanSource, cleanPath) {
+				within = true
+				break
+			}
+		}
+		if !within {
+			return fmt.Errorf("rule[%d].path %s must be inside a source directory", index, cleanPath)
+		}
+		if override.Mode != RestoreReplace && override.Mode != RestoreMerge && override.Mode != RestoreKeep {
+			return fmt.Errorf("rule[%d].mode must be %q, %q, or %q",
+				index, RestoreReplace, RestoreMerge, RestoreKeep)
+		}
+		if _, ok := seen[cleanPath]; ok {
+			return fmt.Errorf("duplicate path %s", cleanPath)
+		}
+		seen[cleanPath] = struct{}{}
+	}
+	return nil
+}
+
+func promptPathWithin(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
 }
 
 func (c Config) LanguageConfigured() bool {

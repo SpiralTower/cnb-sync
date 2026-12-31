@@ -226,7 +226,9 @@ func (a *App) editProfiles(cfg *config.Config) error {
 			a.terminal.printf(language, "（无）\n", "(none)\n")
 		}
 		for index, profile := range cfg.Profiles {
-			a.terminal.printf("%d. %s -> %s %s\n", "%d. %s -> %s %s\n", "%d. %s -> %s %s\n",
+			a.terminal.printf(language,
+				"%d. %s\n   源目录：%s\n   远端 WebDAV 目录：%s\n",
+				"%d. %s\n   Source directory: %s\n   Remote WebDAV directory: %s\n",
 				index+1, profile.Name, strings.Join(profile.SourceDirs, ", "), profile.RemoteDir)
 		}
 		a.terminal.printf(language, "1. 添加  2. 编辑  3. 删除  4. 完成\n", "1. Add  2. Edit  3. Delete  4. Finish\n")
@@ -264,7 +266,14 @@ func (a *App) editProfiles(cfg *config.Config) error {
 			if err != nil {
 				return err
 			}
-			cfg.Profiles = append(cfg.Profiles[:index-1], cfg.Profiles[index:]...)
+			name := cfg.Profiles[index-1].Name
+			deleteProfile, err := a.terminal.confirmDeletion(language, name)
+			if err != nil {
+				return err
+			}
+			if deleteProfile {
+				cfg.Profiles = append(cfg.Profiles[:index-1], cfg.Profiles[index:]...)
+			}
 		case 4:
 			if len(cfg.Profiles) == 0 {
 				a.terminal.errorf(language, "至少需要一个备份项。\n", "At least one profile is required.\n")
@@ -289,7 +298,8 @@ func (a *App) promptProfile(language string, current config.Profile) (config.Pro
 	if defaultRemote == "" {
 		defaultRemote = "/" + current.Name
 	}
-	current.RemoteDir, err = a.required(language, "远端目录", "Remote directory", defaultRemote)
+	current.RemoteDir, err = a.required(language,
+		"远端 WebDAV 目录", "Remote WebDAV directory", defaultRemote)
 	if err != nil {
 		return config.Profile{}, err
 	}
@@ -303,16 +313,19 @@ func (a *App) promptProfile(language string, current config.Profile) (config.Pro
 		return config.Profile{}, err
 	}
 
-	modeDefault := 3
+	modeDefault := 4
 	switch current.RestoreMode {
 	case config.RestoreReplace:
 		modeDefault = 1
 	case config.RestoreMerge:
 		modeDefault = 2
+	case config.RestoreKeep:
+		modeDefault = 3
 	}
-	a.terminal.printf(language, "该备份项恢复方式：1. 完整替换  2. 合并覆盖  3. 每次询问\n",
-		"Restore mode for this profile: 1. Replace  2. Merge  3. Ask every time\n")
-	modeChoice, err := a.terminal.choose(language, "恢复方式", "Restore mode", 3, modeDefault)
+	a.terminal.printf(language,
+		"该备份项恢复方式：1. 完整替换  2. 合并覆盖  3. 本地优先  4. 每次询问\n",
+		"Restore mode for this profile: 1. Replace  2. Merge  3. Keep local files  4. Ask every time\n")
+	modeChoice, err := a.terminal.choose(language, "恢复方式", "Restore mode", 4, modeDefault)
 	if err != nil {
 		return config.Profile{}, err
 	}
@@ -321,8 +334,16 @@ func (a *App) promptProfile(language string, current config.Profile) (config.Pro
 		current.RestoreMode = config.RestoreReplace
 	case 2:
 		current.RestoreMode = config.RestoreMerge
+	case 3:
+		current.RestoreMode = config.RestoreKeep
 	default:
 		current.RestoreMode = config.RestoreAsk
+	}
+	current.RestoreOverrides, err = a.promptRestoreOverrides(
+		language, current.SourceDirs, current.RestoreOverrides,
+	)
+	if err != nil {
+		return config.Profile{}, err
 	}
 	return current, nil
 }
@@ -376,6 +397,136 @@ func (a *App) promptSourceDirs(language string, current []string) ([]string, err
 			}
 			result = append(result, filepath.Clean(value))
 		}
+	}
+}
+
+func (a *App) promptRestoreOverrides(
+	language string,
+	sourceDirs []string,
+	current []config.RestoreOverride,
+) ([]config.RestoreOverride, error) {
+	rules := append([]config.RestoreOverride(nil), current...)
+	for {
+		a.terminal.printf(language, "\n特殊路径规则：\n", "\nSpecial path rules:\n")
+		if len(rules) == 0 {
+			a.terminal.printf(language, "（无）\n", "(none)\n")
+		}
+		for index, rule := range rules {
+			a.terminal.printf("%d. %s -> %s\n", "%d. %s -> %s\n", "%d. %s -> %s\n",
+				index+1, rule.Path, restoreModeLabel(language, rule.Mode))
+		}
+		a.terminal.printf(language,
+			"1. 添加  2. 修改  3. 删除  4. 完成\n",
+			"1. Add  2. Edit  3. Delete  4. Finish\n")
+		choice, err := a.terminal.choose(language, "规则操作", "Rule action", 4, 4)
+		if err != nil {
+			return nil, err
+		}
+		switch choice {
+		case 1:
+			rule, err := a.promptRestoreOverride(language, sourceDirs, config.RestoreOverride{}, rules)
+			if err != nil {
+				return nil, err
+			}
+			rules = append(rules, rule)
+		case 2:
+			if len(rules) == 0 {
+				a.terminal.errorf(language, "没有可修改的规则。\n", "There are no rules to edit.\n")
+				continue
+			}
+			index, err := a.terminal.choose(language, "规则序号", "Rule number", len(rules), 1)
+			if err != nil {
+				return nil, err
+			}
+			others := append([]config.RestoreOverride(nil), rules[:index-1]...)
+			others = append(others, rules[index:]...)
+			rule, err := a.promptRestoreOverride(language, sourceDirs, rules[index-1], others)
+			if err != nil {
+				return nil, err
+			}
+			rules[index-1] = rule
+		case 3:
+			if len(rules) == 0 {
+				a.terminal.errorf(language, "没有可删除的规则。\n", "There are no rules to delete.\n")
+				continue
+			}
+			index, err := a.terminal.choose(language, "规则序号", "Rule number", len(rules), 1)
+			if err != nil {
+				return nil, err
+			}
+			rules = append(rules[:index-1], rules[index:]...)
+		default:
+			if err := config.ValidateRestoreOverrides(sourceDirs, rules); err != nil {
+				a.terminal.errorf(language, "%v\n", "%v\n", sanitizeError(err))
+				continue
+			}
+			if len(rules) == 0 {
+				return nil, nil
+			}
+			return rules, nil
+		}
+	}
+}
+
+func (a *App) promptRestoreOverride(
+	language string,
+	sourceDirs []string,
+	current config.RestoreOverride,
+	others []config.RestoreOverride,
+) (config.RestoreOverride, error) {
+	for {
+		value, err := a.terminal.prompt(language,
+			"特殊路径（绝对路径）", "Special path (absolute)", current.Path)
+		if err != nil {
+			return config.RestoreOverride{}, err
+		}
+		rule := config.RestoreOverride{
+			Path: filepath.Clean(strings.TrimSpace(value)),
+			Mode: current.Mode,
+		}
+		if rule.Mode == "" {
+			rule.Mode = config.RestoreKeep
+		}
+		defaultChoice := 3
+		switch rule.Mode {
+		case config.RestoreReplace:
+			defaultChoice = 1
+		case config.RestoreMerge:
+			defaultChoice = 2
+		}
+		a.terminal.printf(language,
+			"路径恢复方式：1. 完整替换  2. 合并覆盖  3. 本地优先\n",
+			"Path restore mode: 1. Replace  2. Merge  3. Keep local files\n")
+		choice, err := a.terminal.choose(language, "路径恢复方式", "Path restore mode", 3, defaultChoice)
+		if err != nil {
+			return config.RestoreOverride{}, err
+		}
+		switch choice {
+		case 1:
+			rule.Mode = config.RestoreReplace
+		case 2:
+			rule.Mode = config.RestoreMerge
+		default:
+			rule.Mode = config.RestoreKeep
+		}
+		candidate := append([]config.RestoreOverride(nil), others...)
+		candidate = append(candidate, rule)
+		if err := config.ValidateRestoreOverrides(sourceDirs, candidate); err != nil {
+			a.terminal.errorf(language, "%v\n", "%v\n", sanitizeError(err))
+			continue
+		}
+		return rule, nil
+	}
+}
+
+func restoreModeLabel(language, mode string) string {
+	switch mode {
+	case config.RestoreReplace:
+		return message(language, "完整替换", "replace")
+	case config.RestoreMerge:
+		return message(language, "合并覆盖", "merge")
+	default:
+		return message(language, "本地优先", "keep")
 	}
 }
 

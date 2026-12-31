@@ -210,6 +210,72 @@ profiles:
 	}
 }
 
+func TestRestoreKeepAndOverridesRoundTripWithNormalization(t *testing.T) {
+	t.Parallel()
+	path := writeConfig(t, strings.TrimSpace(`
+profiles:
+  - name: app
+    source_dirs: /srv/./app/
+    restore_mode: KEEP
+    remote_dir: /app
+    restore_overrides:
+      - path: /srv/app/./config/../config
+        mode: KEEP
+      - path: /srv/app/uploads/
+        mode: REPLACE
+`)+"\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := cfg.Profiles[0]
+	want := []RestoreOverride{
+		{Path: "/srv/app/config", Mode: RestoreKeep},
+		{Path: "/srv/app/uploads", Mode: RestoreReplace},
+	}
+	if profile.RestoreMode != RestoreKeep || !reflect.DeepEqual(profile.RestoreOverrides, want) {
+		t.Fatalf("profile = %+v, want restore mode keep and overrides %+v", profile, want)
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(reloaded.Profiles[0].RestoreOverrides, want) {
+		t.Fatalf("reloaded overrides = %+v, want %+v", reloaded.Profiles[0].RestoreOverrides, want)
+	}
+}
+
+func TestValidateRejectsInvalidRestoreOverrides(t *testing.T) {
+	t.Parallel()
+	tests := map[string][]RestoreOverride{
+		"outside source": {{Path: "/etc/app/config", Mode: RestoreKeep}},
+		"source root":    {{Path: "/srv/app", Mode: RestoreKeep}},
+		"duplicate path": {
+			{Path: "/srv/app/config", Mode: RestoreKeep},
+			{Path: "/srv/app/./config/", Mode: RestoreReplace},
+		},
+		"ask mode": {{Path: "/srv/app/config", Mode: RestoreAsk}},
+		"relative": {{Path: "app/config", Mode: RestoreKeep}},
+	}
+	for name, overrides := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Defaults()
+			cfg.Profiles = []Profile{{
+				Name: "app", SourceDirs: []string{"/srv/app"}, RestoreMode: RestoreKeep,
+				RestoreOverrides: overrides, RemoteDir: "/app",
+			}}
+			cfg.Normalize()
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("Validate() succeeded for invalid restore override")
+			}
+		})
+	}
+}
+
 func TestValidateRejectsInvalidConfiguration(t *testing.T) {
 	t.Parallel()
 	tests := map[string]func(*Config){

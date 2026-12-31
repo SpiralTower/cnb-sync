@@ -49,7 +49,7 @@ func TestInspectRestoreTargetFindsMountPointAndNestedMounts(t *testing.T) {
 	if !reflect.DeepEqual(inspection.NestedMountPoints, []string{nested}) {
 		t.Fatalf("nested mounts = %v, want [%s]", inspection.NestedMountPoints, nested)
 	}
-	if !reflect.DeepEqual(inspection.Strategies, []RestoreMode{RestoreReplace, RestoreMerge}) {
+	if !reflect.DeepEqual(inspection.Strategies, []RestoreMode{RestoreReplace, RestoreMerge, RestoreKeep}) {
 		t.Fatalf("strategies = %v", inspection.Strategies)
 	}
 }

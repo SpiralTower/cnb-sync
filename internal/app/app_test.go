@@ -731,6 +731,7 @@ func TestConfigProfilesUpdatesOnlyProfiles(t *testing.T) {
 		"",
 		"2",
 		"4",
+		"4",
 	}, "\n")
 	var out, errOut bytes.Buffer
 	application := New("test", strings.NewReader(input), &out, &errOut, true)
@@ -895,6 +896,7 @@ func TestMenuSeparatesProfileAndSettingsEditors(t *testing.T) {
 		"",
 		"",
 		"4",
+		"4",
 		"5",
 		"https://new.example/dav",
 		"new-user",
@@ -973,6 +975,7 @@ func TestMenuFirstRunCompletesSetupBeforeShowingMenu(t *testing.T) {
 		"",
 		"",
 		"",
+		"4",
 		"4",
 		"0",
 	}, "\n")
@@ -1141,6 +1144,123 @@ func TestInteractiveAskModeDoesNotPersistSelection(t *testing.T) {
 	}
 	if reloaded.Profiles[0].RestoreMode != config.RestoreAsk {
 		t.Fatalf("interactive choice persisted restore mode %q", reloaded.Profiles[0].RestoreMode)
+	}
+}
+
+func TestDownloadOptionsCanChangeAndSaveRestoreMode(t *testing.T) {
+	tests := []struct {
+		name             string
+		replacementMode  string
+		save             string
+		wantSavedMode    string
+		wantTargetFile   string
+		wantLocalExtra   bool
+		wantSaveQuestion bool
+	}{
+		{
+			name:             "change for one download",
+			replacementMode:  "3",
+			save:             "n",
+			wantSavedMode:    config.RestoreReplace,
+			wantTargetFile:   "local",
+			wantLocalExtra:   true,
+			wantSaveQuestion: true,
+		},
+		{
+			name:             "change and save",
+			replacementMode:  "2",
+			save:             "y",
+			wantSavedMode:    config.RestoreMerge,
+			wantTargetFile:   "archived",
+			wantLocalExtra:   true,
+			wantSaveQuestion: true,
+		},
+		{
+			name:             "unchanged mode does not ask to save",
+			replacementMode:  "1",
+			wantSavedMode:    config.RestoreReplace,
+			wantTargetFile:   "archived",
+			wantLocalExtra:   false,
+			wantSaveQuestion: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := newAppDAV(t)
+			defer server.Close()
+			base := t.TempDir()
+			source := filepath.Join(base, "source", "app")
+			mustAppMkdir(t, source, 0o755)
+			writeAppFile(t, filepath.Join(source, "target.txt"), []byte("archived"), 0o600)
+			writeAppFile(t, filepath.Join(source, "missing.txt"), []byte("missing"), 0o600)
+
+			configPath := filepath.Join(base, "config", "cnb-sync-conf.conf")
+			cfg := config.Defaults()
+			cfg.Language = config.LanguageEnglish
+			cfg.WebDAV = config.WebDAVConfig{
+				BaseURL:    server.URL(),
+				Username:   "user",
+				Password:   "pass",
+				Auth:       config.AuthBasic,
+				RemoteRoot: "/backup",
+			}
+			cfg.Storage.TempDir = filepath.Join(base, "work")
+			cfg.Archive.Password = "archive-secret"
+			cfg.Profiles = []config.Profile{{
+				Name:        "app",
+				SourceDirs:  []string{source},
+				RestoreMode: config.RestoreReplace,
+				RemoteDir:   "/app",
+			}}
+			if err := config.Save(configPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			fixedNow := func() time.Time {
+				return time.Date(2026, 12, 3, 8, 9, 10, 0, time.UTC)
+			}
+			upload := New("test", strings.NewReader(""), io.Discard, io.Discard, false)
+			upload.ConfigPath = configPath
+			upload.Now = fixedNow
+			if code := upload.Run([]string{"--upload", "app", "--yes"}); code != 0 {
+				t.Fatalf("upload code = %d", code)
+			}
+
+			writeAppFile(t, filepath.Join(source, "target.txt"), []byte("local"), 0o600)
+			writeAppFile(t, filepath.Join(source, "local.txt"), []byte("local extra"), 0o600)
+			if err := os.Remove(filepath.Join(source, "missing.txt")); err != nil {
+				t.Fatal(err)
+			}
+
+			steps := []string{"", "O", test.replacementMode}
+			if test.wantSaveQuestion {
+				steps = append(steps, test.save)
+			}
+			steps = append(steps, "y")
+			var out, errOut bytes.Buffer
+			download := New("test", strings.NewReader(strings.Join(steps, "\n")+"\n"), &out, &errOut, true)
+			download.ConfigPath = configPath
+			download.Now = fixedNow
+			if code := download.Run([]string{"--download", "app"}); code != 0 {
+				t.Fatalf("download code = %d, stderr = %q, output = %q", code, errOut.String(), out.String())
+			}
+			if got := strings.Count(out.String(), "[y/N/O]"); got != 2 {
+				t.Fatalf("confirmation count = %d, want 2; output = %q", got, out.String())
+			}
+			if got := strings.Contains(out.String(), "Save this restore mode"); got != test.wantSaveQuestion {
+				t.Fatalf("save question = %v, want %v; output = %q", got, test.wantSaveQuestion, out.String())
+			}
+			readAppFileEqual(t, filepath.Join(source, "target.txt"), []byte(test.wantTargetFile))
+			if _, err := os.Stat(filepath.Join(source, "local.txt")); (err == nil) != test.wantLocalExtra {
+				t.Fatalf("local.txt existence = %v, want %v", err == nil, test.wantLocalExtra)
+			}
+			reloaded, err := config.Load(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Profiles[0].RestoreMode != test.wantSavedMode {
+				t.Fatalf("saved mode = %q, want %q", reloaded.Profiles[0].RestoreMode, test.wantSavedMode)
+			}
+		})
 	}
 }
 
@@ -1552,6 +1672,7 @@ func TestConfigWizardCreatesNormalizedProtectedConfig(t *testing.T) {
 				"",
 				"",
 				"4",
+				"4",
 			}, "\n")
 			var out, errOut bytes.Buffer
 			application := New("test", strings.NewReader(input), &out, &errOut, true)
@@ -1615,18 +1736,18 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 	}{
 		{
 			name:               "new profile asks by default",
-			input:              "app\n/srv/app\n/etc/app\n\n\n\n\n\n",
+			input:              "app\n/srv/app\n/etc/app\n\n\n\n\n\n4\n",
 			wantDirs:           []string{"/srv/app", "/etc/app"},
 			wantRestore:        config.RestoreAsk,
-			wantRestoreDefault: "3",
+			wantRestoreDefault: "4",
 		},
 		{
 			name:               "new profile stores merge choice",
-			input:              "app\n/srv/app\n\n\n\ny\n2\n",
+			input:              "app\n/srv/app\n\n\n\ny\n2\n4\n",
 			wantDirs:           []string{"/srv/app"},
 			wantRestore:        config.RestoreMerge,
 			wantMultipart:      true,
-			wantRestoreDefault: "3",
+			wantRestoreDefault: "4",
 		},
 		{
 			name: "editing replace profile defaults to replace",
@@ -1634,7 +1755,7 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
 				RestoreMode: config.RestoreReplace, RemoteDir: "/app", Password: "secret",
 			},
-			input:              "\n\n\n\n\n\n",
+			input:              "\n\n\n\n\n\n4\n",
 			wantDirs:           []string{"/srv/app", "/etc/app"},
 			wantRestore:        config.RestoreReplace,
 			wantRestoreDefault: "1",
@@ -1645,7 +1766,7 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
 				RestoreMode: config.RestoreMerge, RemoteDir: "/app",
 			},
-			input:              "\n\n\n\n\n\n",
+			input:              "\n\n\n\n\n\n4\n",
 			wantDirs:           []string{"/srv/app", "/etc/app"},
 			wantRestore:        config.RestoreMerge,
 			wantRestoreDefault: "2",
@@ -1656,10 +1777,10 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 				Name: "app", SourceDirs: []string{"/srv/app", "/etc/app"},
 				RestoreMode: config.RestoreAsk, RemoteDir: "/app",
 			},
-			input:              "\n\n\n\n\n\n",
+			input:              "\n\n\n\n\n\n4\n",
 			wantDirs:           []string{"/srv/app", "/etc/app"},
 			wantRestore:        config.RestoreAsk,
-			wantRestoreDefault: "3",
+			wantRestoreDefault: "4",
 		},
 	}
 	for _, test := range tests {
@@ -1681,7 +1802,7 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 			if profile.MultipartUpload != test.wantMultipart {
 				t.Fatalf("MultipartUpload = %v, want %v", profile.MultipartUpload, test.wantMultipart)
 			}
-			if !strings.Contains(out.String(), "该备份项恢复方式：1. 完整替换  2. 合并覆盖  3. 每次询问") {
+			if !strings.Contains(out.String(), "该备份项恢复方式：1. 完整替换  2. 合并覆盖  3. 本地优先  4. 每次询问") {
 				t.Fatalf("restore mode choices = %q", out.String())
 			}
 			if !strings.Contains(out.String(), "恢复方式 ["+test.wantRestoreDefault+"]:") {
@@ -1691,6 +1812,67 @@ func TestPromptProfileCollectsSourceDirsAndProfileRestoreMode(t *testing.T) {
 				t.Fatalf("standalone restore mode question is still present: %q", out.String())
 			}
 		})
+	}
+}
+
+func TestDeleteProfileRequiresExactY(t *testing.T) {
+	t.Parallel()
+	for _, answer := range []string{"", "n"} {
+		answer := answer
+		t.Run("answer "+answer, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.Defaults()
+			cfg.Profiles = []config.Profile{
+				{Name: "first", SourceDirs: []string{"/srv/first"}, RemoteDir: "/first"},
+				{Name: "second", SourceDirs: []string{"/srv/second"}, RemoteDir: "/second"},
+			}
+			var out, errOut bytes.Buffer
+			application := &App{terminal: newTerminal(
+				strings.NewReader("3\n1\n"+answer+"\n4\n"), &out, &errOut, true,
+			)}
+			if err := application.editProfiles(&cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Profiles) != 2 {
+				t.Fatalf("profiles after answer %q = %+v", answer, cfg.Profiles)
+			}
+			if !strings.Contains(out.String(), "first") ||
+				!strings.Contains(out.String(), "[y/N]") {
+				t.Fatalf("delete confirmation output = %q", out.String())
+			}
+		})
+	}
+
+	cfg := config.Defaults()
+	cfg.Profiles = []config.Profile{
+		{Name: "first", SourceDirs: []string{"/srv/first"}, RemoteDir: "/first"},
+		{Name: "second", SourceDirs: []string{"/srv/second"}, RemoteDir: "/second"},
+	}
+	application := &App{terminal: newTerminal(
+		strings.NewReader("3\n1\ny\n4\n"), io.Discard, io.Discard, true,
+	)}
+	if err := application.editProfiles(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "second" {
+		t.Fatalf("profiles after y = %+v", cfg.Profiles)
+	}
+}
+
+func TestRestoreOverrideManagerAddsAndNormalizesRule(t *testing.T) {
+	t.Parallel()
+	var out, errOut bytes.Buffer
+	application := &App{terminal: newTerminal(
+		strings.NewReader("1\n/srv/app/./config\n\n4\n"),
+		&out, &errOut, true,
+	)}
+	rules, err := application.promptRestoreOverrides(config.LanguageEnglish, []string{"/srv/app"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []config.RestoreOverride{{Path: "/srv/app/config", Mode: config.RestoreKeep}}
+	if !reflect.DeepEqual(rules, want) {
+		t.Fatalf("rules = %+v, want %+v; output = %q", rules, want, out.String())
 	}
 }
 

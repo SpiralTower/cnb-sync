@@ -36,14 +36,18 @@ profiles:
       - /var/www/app
       - /etc/app
     restore_mode: ask
+    restore_overrides:
+      - path: /var/www/app/config
+        mode: keep
+      - path: /var/www/app/uploads
+        mode: replace
     remote_dir: /app
     password: ""
     multipart_upload: true
 ```
-
 `source_dirs` 是上传源目录列表，也是恢复目标目录列表。可为一个或者多个目录，每个备份项至少需要一个源目录；目录必须是不为 `/` 的绝对路径，不能是符号链接，彼此不能相同、包含或被包含。`storage.temp_dir` 不能是 `/`，也不能位于任何源目录内。
 
-`profiles[].restore_mode` 可为 `replace`、`merge` 或 `ask`，缺失时按 `ask` 处理。`profiles[].password` 非空时覆盖全局 `archive.password`。
+`profiles[].restore_mode` 可为 `replace`、`merge`、`keep` 或 `ask`，缺失时按 `ask` 处理。`keep` 只恢复缺失条目，并保留当前目标主机中已有的文件、目录、符号链接和类型冲突。`profiles[].restore_overrides` 的路径必须是某个源目录内部的绝对路径，模式只能为 `replace`、`merge` 或 `keep`。在恢复时，更具体的路径规则优先，同一路径规范化后不能重复。`profiles[].password` 非空时覆盖全局 `archive.password`。
 
 启用 `profiles[].multipart_upload` 后，完整 `.age` 文件会切成 `part_size_mib` 大小的分片并发上传以提高上传速度。未启用时继续使用单个文件上传。
 
@@ -79,6 +83,6 @@ cnb-sync --version
 
 ## 恢复行为
 
-恢复会先校验清单、预检所有目标并完整解包验证归档，之后才开始修改目标。`replace` 对每个目标目录完整替换，删除归档外条目；`merge` 对每个目标递归合并，保留未涉及的归档外条目，类型冲突路径整体替换。
+恢复会先校验清单、预检所有目标并完整解包验证归档，之后才开始修改目标。`replace` 对每个目标目录完整替换，删除归档外条目；`merge` 对每个目标递归合并，保留未涉及的归档外条目，类型冲突路径整体替换；`keep` 递归补充缺失条目，不修改现有条目。`restore_overrides` 在基础恢复模式选定后按路径生效。
 
 `replace` 遇到目标内嵌套挂载点会在移动内容前失败；`merge` 允许保留未涉及的嵌套挂载点，但归档路径触及该挂载点或其祖先/子路径时会提前失败。恢复会保留归档内的权限、修改时间和安全相对符号链接，不会跟随目标中的符号链接写出目标目录。
